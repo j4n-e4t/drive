@@ -27,7 +27,10 @@ final class Item: NSObject, NSFileProviderItem {
     }
     // A pin changes the Finder policy but never invalidates an outstanding edit.
     func matches(_ base: NSFileProviderItemVersion) -> Bool {
-        guard base.contentVersion == itemVersion.contentVersion else { return false }
+        base.contentVersion == itemVersion.contentVersion && matchesMetadata(base)
+    }
+
+    func matchesMetadata(_ base: NSFileProviderItemVersion) -> Bool {
         let metadata = String(decoding: base.metadataVersion, as: UTF8.self)
         return metadata == "\(entry.parent)/true/\(entry.name)" || metadata == "\(entry.parent)/false/\(entry.name)"
     }

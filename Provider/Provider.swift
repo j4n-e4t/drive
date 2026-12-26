@@ -92,10 +92,7 @@ final class Provider: NSObject, NSFileProviderReplicatedExtension, NSFileProvide
                 let parent = try store.index.lookup(item.parentItemIdentifier)
                 let path = parent.path + [item.filename]
                 if path != entry.path {
-                    try await dav.write("MOVE", path: entry.path, match: entry.etag, destination: path)
-                    let moved = try await dav.list(path, parent: parent.id, children: false)[0]
-                    guard moved.id == entry.id, moved.etag == entry.etag else { throw DriveError("Moved item changed") }
-                    entry = moved
+                    entry = try await dav.move(entry, to: path, parent: parent.id)
                 }
             }
             if fields.contains(.contents) {

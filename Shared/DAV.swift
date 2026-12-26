@@ -35,7 +35,7 @@ enum DAVConflict: Int, LocalizedError {
     }
 }
 
-struct DAV {
+struct DAV: Sendable {
     let account: Account
     let secrets: Credentials
     var session = DAV.transport
@@ -104,6 +104,23 @@ struct DAV {
               let size = item.size, try file.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) == size
         else { throw NSFileProviderError(.versionNoLongerAvailable) }
         try FileManager.default.moveItem(at: file, to: target)
+    }
+
+    func move(_ entry: Entry, to path: [String], parent: String) async throws -> Entry {
+        // SabreDAV compares specific If-Match tags only for files. Check folder
+        // identity and version immediately before requiring existence on MOVE.
+        if entry.folder {
+            let source = try await list(entry.path, parent: entry.parent, children: false)[0]
+            guard source.folder, source.id == entry.id, source.etag == entry.etag else {
+                throw DAVConflict.changed
+            }
+        }
+        try await write("MOVE", path: entry.path, match: entry.folder ? "*" : entry.etag, destination: path)
+        let moved = try await list(path, parent: parent, children: false)[0]
+        guard moved.id == entry.id, moved.folder == entry.folder, entry.folder || moved.etag == entry.etag else {
+            throw DriveError("Moved item changed")
+        }
+        return moved
     }
 
     @discardableResult

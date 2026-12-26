@@ -14,23 +14,32 @@ private final class Fixture: URLProtocol {
             if match == nil { precondition(request.value(forHTTPHeaderField: "If-None-Match") == "*") }
             code = match == "\"old\"" ? 412 : 201
         case "MOVE":
-            precondition(match == "\"v1\"" && request.value(forHTTPHeaderField: "Overwrite") == "F")
+            precondition(url.lastPathComponent != "changed")
+            precondition(match == (url.lastPathComponent == "folder" ? "*" : "\"v1\""))
+            precondition(request.value(forHTTPHeaderField: "Overwrite") == "F")
             precondition(request.value(forHTTPHeaderField: "Destination")?.hasSuffix("/new%20name") == true)
             code = 201
         case "PROPFIND":
-            precondition(request.value(forHTTPHeaderField: "Depth") == "0")
-            let tag = url.lastPathComponent == "changed" ? "v2" : "v1"
+            let children = request.value(forHTTPHeaderField: "Depth") == "1"
+            let child = children && url.lastPathComponent == "changed" ? """
+              <d:response><d:href>\(url.absoluteString)/new</d:href><d:propstat><d:prop>
+                <oc:fileid>4</oc:fileid><d:resourcetype><d:collection/></d:resourcetype>
+                <d:getetag>"v1"</d:getetag>
+              </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+            """ : ""
+            let tag = ["changed", "empty"].contains(url.lastPathComponent) ? "v2" : "v1"
             body = Data("""
             <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
               <d:response><d:href>\(url.absoluteString)</d:href><d:propstat><d:prop>
                 <oc:fileid>3</oc:fileid><d:resourcetype><d:collection/></d:resourcetype>
                 <d:getetag>"\(tag)"</d:getetag>
               </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+            \(child)
             </d:multistatus>
             """.utf8)
             code = 207
         case "DELETE":
-            precondition(match == "\"v1\"")
+            precondition(match == (url.lastPathComponent == "new name" ? "\"v1\"" : "*"))
             precondition(url.lastPathComponent != "changed")
             code = Int(url.lastPathComponent) ?? 204
         case "GET" where url.path == "/nc/ocs/v2.php/cloud/user":
@@ -78,6 +87,17 @@ func checkTransport(_ client: DAV) async throws {
     do {
         try await dav.write("PUT", path: item.path, match: "\"old\"", file: url)
         fatalError("Conflict accepted")
+    } catch DAVConflict.changed {}
+    var folder = Entry(id: "3", parent: Entry.root, path: ["folder"], folder: true, etag: "\"v1\"")
+    let moved = try await dav.move(folder, to: ["new name"], parent: Entry.root)
+    precondition(moved.id == folder.id && moved.name == "new name")
+    try await dav.delete(folder, version: Item(folder).itemVersion, recursive: true)
+    folder.path = ["empty"]
+    try await dav.delete(folder, version: Item(folder).itemVersion, recursive: false)
+    folder.path = ["changed"]
+    do {
+        _ = try await dav.move(folder, to: ["new name"], parent: Entry.root)
+        fatalError("Stale folder moved")
     } catch DAVConflict.changed {}
     for name in ["409", "412", "423", "changed"] {
         let folder = Entry(id: "3", parent: Entry.root, path: [name], folder: true, etag: "\"v1\"", pinned: true)
