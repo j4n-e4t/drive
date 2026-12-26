@@ -7,6 +7,8 @@ final class SyncStatus {
     struct Summary {
         let text: String
         let errors: Int
+        let issues: [SyncIssue]
+        let conflicts: [String: Conflict]
     }
 
     private(set) var summaries = [String: Summary]()
@@ -24,6 +26,7 @@ final class SyncStatus {
             backups[account.id] = backup
             backup.onErrorsChanged = { [weak self] in self?.updateBadge() }
             if backup.automatic { backup.start() }
+            Task { try? await retry(account) }
         }
         monitoring?.cancel()
         monitoring = Task { [weak self] in
@@ -36,6 +39,25 @@ final class SyncStatus {
         }
     }
 
+    /// macOS leaves a failed change alone until it hears that the cause is gone.
+    func retry(_ account: Account) async throws {
+        guard let manager = NSFileProviderManager(for: account.domain) else { throw DriveError("Domain unavailable") }
+        for code in [NSFileProviderError.cannotSynchronize, .serverUnreachable, .insufficientQuota, .notAuthenticated] {
+            try await manager.signalErrorResolved(NSFileProviderError(code))
+        }
+        try await manager.signalEnumerator(for: .workingSet)
+    }
+
+    func resolve(_ conflict: Conflict, with choice: Conflict.Choice, in account: Account) async throws {
+        guard var latest = account.conflict(for: conflict.id) else { throw DriveError("This conflict is already resolved.") }
+        var shown = latest
+        shown.choice = conflict.choice
+        guard shown == conflict else { throw DriveError("The file changed again. Review the new versions.") }
+        latest.choice = choice
+        try account.store(latest)
+        try await retry(account)
+    }
+
     private func refresh(_ accounts: [Account]) async {
         var next = [String: Summary]()
         for account in accounts {
@@ -43,7 +65,9 @@ final class SyncStatus {
             let reader = DomainSummary(manager: manager, local: false)
             let text = await reader.read()
             guard !Task.isCancelled else { return }
-            next[account.id] = Summary(text: text, errors: reader.errors)
+            let conflicts = reader.issues.compactMap { account.conflict(for: $0.id) }
+            next[account.id] = Summary(text: text, errors: reader.errors, issues: reader.issues,
+                                       conflicts: Dictionary(conflicts.map { ($0.id, $0) }) { $1 })
         }
         guard !Task.isCancelled else { return }
         summaries = next

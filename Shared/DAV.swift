@@ -35,6 +35,11 @@ enum DAVConflict: Int, LocalizedError {
     }
 }
 
+struct UnexpectedStatus: LocalizedError {
+    let code: Int
+    var errorDescription: String? { "Unexpected WebDAV response (HTTP \(code))" }
+}
+
 struct DAV: Sendable {
     let account: Account
     let secrets: Credentials
@@ -77,7 +82,7 @@ struct DAV: Sendable {
         case 404: throw NSFileProviderError(.noSuchItem)
         case 507: throw NSFileProviderError(.insufficientQuota)
         case 500...599: throw NSFileProviderError(.serverUnreachable)
-        default: throw DriveError("Unexpected WebDAV response (HTTP \(http.statusCode))")
+        default: throw UnexpectedStatus(code: http.statusCode)
         }
     }
 
@@ -107,11 +112,12 @@ struct DAV: Sendable {
     }
 
     func move(_ entry: Entry, to path: [String], parent: String) async throws -> Entry {
-        // SabreDAV compares specific If-Match tags only for files. Check folder
-        // identity and version immediately before requiring existence on MOVE.
+        // SabreDAV compares specific If-Match tags only for files. Check folder identity
+        // immediately before requiring existence on MOVE. Its ETag changes with anything
+        // inside it, which a move keeps, so a different one is no conflict.
         if entry.folder {
             let source = try await list(entry.path, parent: entry.parent, children: false)[0]
-            guard source.folder, source.id == entry.id, source.etag == entry.etag else {
+            guard source.folder, source.id == entry.id else {
                 throw DAVConflict.changed
             }
         }

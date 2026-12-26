@@ -10,10 +10,18 @@ import Foundation
 /// camera filename. Files of one asset share the hash, so the two halves of a
 /// Live Photo stay next to each other.
 enum RemotePath {
+    static func hash(of assetID: String) -> String {
+        SHA256.hash(data: Data(assetID.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The hash of the asset that a file in the backup belongs to.
+    static func hash(inPath path: String) -> String? {
+        path.wholeMatch(of: #/.*_([0-9a-f]{12})(-[0-9]+)?(\.[^./]*)?/#).map { String($0.1) }
+    }
+
     /// Returns one path per filename, in the same order.
     static func paths(folder: String, assetID: String, createdAt: Date?, filenames: [String]) -> [String] {
-        let hash = SHA256.hash(data: Data(assetID.utf8)).prefix(6)
-            .map { String(format: "%02x", $0) }.joined()
+        let hash = hash(of: assetID)
 
         var directory = folder.split(separator: "/").map(String.init)
         if let createdAt {

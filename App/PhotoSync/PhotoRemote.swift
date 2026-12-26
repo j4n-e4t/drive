@@ -19,6 +19,15 @@ extension DAV: RemoteStore {
         return size
     }
 
+    func contents(of folder: String) async throws -> [RemoteItem]? {
+        do {
+            return try await list(folder.components(separatedBy: "/"), parent: Entry.root, children: true)
+                .dropFirst().map { RemoteItem(name: $0.name, folder: $0.folder, size: $0.size) }
+        } catch let error as NSFileProviderError where error.code == .noSuchItem {
+            return nil
+        }
+    }
+
     func createDirectory(_ path: String) async throws {
         if let existing = try await metadata(path) {
             guard existing.folder else { throw DriveError("A file already exists at \(path).") }

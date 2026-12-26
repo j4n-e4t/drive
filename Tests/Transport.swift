@@ -14,8 +14,7 @@ private final class Fixture: URLProtocol {
             if match == nil { precondition(request.value(forHTTPHeaderField: "If-None-Match") == "*") }
             code = match == "\"old\"" ? 412 : 201
         case "MOVE":
-            precondition(url.lastPathComponent != "changed")
-            precondition(match == (url.lastPathComponent == "folder" ? "*" : "\"v1\""))
+            precondition(match == (["folder", "changed"].contains(url.lastPathComponent) ? "*" : "\"v1\""))
             precondition(request.value(forHTTPHeaderField: "Overwrite") == "F")
             precondition(request.value(forHTTPHeaderField: "Destination")?.hasSuffix("/new%20name") == true)
             code = 201
@@ -95,9 +94,13 @@ func checkTransport(_ client: DAV) async throws {
     folder.path = ["empty"]
     try await dav.delete(folder, version: Item(folder).itemVersion, recursive: false)
     folder.path = ["changed"]
+    // Uploads into a folder change its version, which must not block renaming it.
+    let renamed = try await dav.move(folder, to: ["new name"], parent: Entry.root)
+    precondition(renamed.id == folder.id)
+    folder.id = "9"
     do {
         _ = try await dav.move(folder, to: ["new name"], parent: Entry.root)
-        fatalError("Stale folder moved")
+        fatalError("Replaced folder moved")
     } catch DAVConflict.changed {}
     for name in ["409", "412", "423", "changed"] {
         let folder = Entry(id: "3", parent: Entry.root, path: [name], folder: true, etag: "\"v1\"", pinned: true)

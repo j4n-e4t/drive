@@ -11,6 +11,8 @@ struct Checks {
         let dav = DAV(account: account, secrets: Credentials(password: "fixture"))
         try await checkTransport(dav)
         try await checkPhotos()
+        try await checkConflicts(dav)
+        try await checkJPEG()
         let root = try dav.url([])
         precondition(root.absoluteString == "https://cloud.example.org/nc/remote.php/dav/files/a%20b")
         let request = try dav.request("GET", ["résumé #1%.txt"], match: "\"v1\"")

@@ -32,6 +32,12 @@ actor SyncIndex {
 
     deinit { sqlite3_close(db) }
 
+    static func clearHistory(at url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
     func syncedIDs() throws -> Set<String> {
         let statement = try prepare("SELECT asset_id FROM synced_assets")
         defer { sqlite3_finalize(statement) }
@@ -72,6 +78,23 @@ actor SyncIndex {
         bind(json, to: 2, in: statement)
         bind(syncedAt.formatted(.iso8601), to: 3, in: statement)
         guard sqlite3_step(statement) == SQLITE_DONE else { throw Self.error(db) }
+    }
+
+    /// Either all rows are replaced or none.
+    func replaceAll(with assets: [String: [String]]) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try execute("DELETE FROM synced_assets")
+            for (id, paths) in assets { try insert(assetID: id, remotePaths: paths) }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    private func execute(_ sql: String) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw Self.error(db) }
     }
 
     private func prepare(_ sql: String) throws -> OpaquePointer? {

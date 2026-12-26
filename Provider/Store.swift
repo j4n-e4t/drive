@@ -62,7 +62,7 @@ final class Store {
                 else if let rejection = error as? RejectedDeletion {
                     finish(.failure(rejection.providerError))
                 }
-                else if error is DriveError || error is DAVConflict { finish(.failure(NSFileProviderError(.cannotSynchronize))) }
+                else if error is DriveError || error is DAVConflict || error is EditConflict || error is UnexpectedStatus { finish(.failure(NSFileProviderError(.cannotSynchronize))) }
                 else { finish(.failure(error)) }
             }
         }
@@ -86,6 +86,19 @@ final class Store {
         let listing = try await dav.list(folder?.path ?? [], parent: folder?.parent ?? Entry.root, children: true)
         guard listing[0].id == id.rawValue, listing[0].folder else { throw NSFileProviderError(.noSuchItem) }
         index.merge(listing)
+    }
+
+    /// The item as it is on the server now, or nil if it was deleted there.
+    func current(_ id: ID, dav: DAV) async throws -> Entry? {
+        func probe() async throws -> Entry? {
+            guard let known = index.items[id.rawValue],
+                  let found = try await dav.find(known.path, parent: known.parent), found.id == known.id else { return nil }
+            return found
+        }
+        if let found = try await probe() { return found }
+        // It may have been moved by another client since the last refresh.
+        try await refresh(.workingSet, dav: dav)
+        return try await probe()
     }
 
     func record(_ entry: Entry) -> Item {

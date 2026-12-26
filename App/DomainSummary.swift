@@ -1,6 +1,28 @@
 import UniformTypeIdentifiers
 import FileProvider
 
+struct SyncIssue: Identifiable {
+    enum Kind { case conflict, signIn, other }
+
+    let id: String
+    let name: String
+    let message: String
+    let kind: Kind
+}
+
+extension NSFileProviderManager {
+    /// The imported async version crashes when macOS returns neither a URL nor an error,
+    /// for example while the extension restarts.
+    func visibleURL(for item: NSFileProviderItemIdentifier) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            getUserVisibleURL(for: item) { url, error in
+                if let url { continuation.resume(returning: url) }
+                else { continuation.resume(throwing: error ?? DriveError("This item is not available right now.")) }
+            }
+        }
+    }
+}
+
 final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
     private let enumerator: NSFileProviderEnumerator
     private let local: Bool
@@ -8,6 +30,7 @@ final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
     private var missingSizes = [NSFileProviderItemIdentifier]()
     private var bytes: Int64 = 0
     private(set) var errors = 0
+    private(set) var issues = [SyncIssue]()
     private var rows = [String]()
     private var completion: CheckedContinuation<String, Never>?
 
@@ -39,11 +62,13 @@ final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
             let status: String
             if let error {
                 errors += 1
-                if (error as? NSFileProviderError)?.code == .cannotSynchronize {
-                    status = "Sync stopped. Check recent activity for the failed operation."
-                } else {
-                    status = error.localizedDescription
-                }
+                let code = (error as? NSFileProviderError)?.code
+                issues.append(SyncIssue(
+                    id: item.itemIdentifier.rawValue, name: item.filename,
+                    message: code == .cannotSynchronize
+                        ? "Sync stopped. The reason is in Recent activity." : error.localizedDescription,
+                    kind: code == .notAuthenticated ? .signIn : .other))
+                continue
             } else {
                 status = item.isDownloading == true ? "Downloading" : item.isUploading == true ? "Uploading" : "Pending"
             }
@@ -60,7 +85,7 @@ final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
             Task {
                 do {
                     for id in missingSizes {
-                        let url = try await manager.getUserVisibleURL(for: id)
+                        let url = try await manager.visibleURL(for: id)
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                         var info = stat()
@@ -77,7 +102,7 @@ final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
             return
         }
         if (enumerator as? NSFileProviderPendingSetEnumerator)?.isMaximumSizeReached == true { rows.append("More items pending…") }
-        finish(rows.isEmpty ? "No pending items reported" : rows.joined(separator: "\n"))
+        finish(rows.isEmpty && issues.isEmpty ? "No pending items reported" : rows.joined(separator: "\n"))
     }
 
     func finishEnumeratingWithError(_ error: Error) {

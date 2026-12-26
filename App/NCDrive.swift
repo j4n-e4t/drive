@@ -3,6 +3,21 @@ import FileProvider
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Left over if the app crashed during a sync.
+        if #available(macOS 27.3, *) { Task { await PhotoActivity.endAll() } }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard #available(macOS 27.3, *) else { return }
+        let ended = DispatchSemaphore(value: 0)
+        Task.detached {
+            await PhotoActivity.endAll()
+            ended.signal()
+        }
+        _ = ended.wait(timeout: .now() + 1)
+    }
 }
 
 @main
@@ -16,13 +31,36 @@ struct NCDrive: App {
         Window("Drive for Nextcloud", id: "accounts") {
             Accounts(accounts: $accounts, registered: $registered, sync: sync).frame(minWidth: 720, minHeight: 490)
         }.defaultSize(width: 820, height: 560)
-        Settings { DriveSettings() }
+        WindowGroup("Photo Sync", id: "photos", for: String.self) { $account in
+            PhotoWindow(backup: account.flatMap { sync.backups[$0] })
+        }
+        .windowResizability(.contentSize)
+        .restorationBehavior(.disabled)
+        .commandsRemoved()
+        Settings { DriveSettings(sync: sync) }
         MenuBarExtra {
             DriveMenu(accounts: accounts.filter { registered.contains($0.id) }, sync: sync)
         } label: {
             Image(systemName: sync.errorCount > 0 ? "exclamationmark.icloud" : "icloud")
                 .accessibilityLabel(sync.errorCount > 0 ? "Drive for Nextcloud · Sync error" : "Drive for Nextcloud")
         }
+    }
+}
+
+/// Closes itself when its account is removed. Closing it does not stop a running sync.
+private struct PhotoWindow: View {
+    @Environment(\.dismiss) private var dismiss
+    let backup: PhotoBackup?
+
+    var body: some View {
+        Group {
+            if let backup {
+                PhotoBackupView(backup: backup).navigationTitle("Photo Sync – " + backup.account.name)
+            } else {
+                Color.clear.frame(width: 1, height: 1)
+            }
+        }
+        .onChange(of: backup == nil, initial: true) { _, removed in if removed { dismiss() } }
     }
 }
 
@@ -57,7 +95,7 @@ private extension Account {
         Task { @MainActor in
             do {
                 guard let manager = NSFileProviderManager(for: domain) else { throw DriveError("Domain unavailable") }
-                let root = try await manager.getUserVisibleURL(for: .rootContainer)
+                let root = try await manager.visibleURL(for: .rootContainer)
                 let scoped = root.startAccessingSecurityScopedResource()
                 defer { if scoped { root.stopAccessingSecurityScopedResource() } }
                 guard NSWorkspace.shared.open(root) else { throw DriveError("Finder could not open this location.") }
@@ -67,6 +105,7 @@ private extension Account {
 }
 
 struct Accounts: View {
+    @Environment(\.openWindow) private var openWindow
     @Binding var accounts: [Account]
     @Binding var registered: Set<String>
     let sync: SyncStatus
@@ -77,9 +116,9 @@ struct Accounts: View {
     @State private var materializedRevision = 0
     @State private var selection: String?
     @State private var editing: Account?
-    @State private var photoAccount: Account?
     @State private var removing: Account?
     @State private var message = ""
+    @State private var resolving: Conflict?
     @State private var activity = ""
     private var selected: Account? { accounts.first { $0.id == selection } }
 
@@ -123,9 +162,9 @@ struct Accounts: View {
                         Button("Open in Finder", systemImage: "folder") { account.openInFinder() }
                             .buttonStyle(.borderedProminent).disabled(!registered.contains(account.id))
                         if let backup = sync.backups[account.id] {
-                            Button(backup.running ? "Syncing Photos…" : "Photo Sync…",
+                            Button(backup.rebuilding ? "Rebuilding…" : backup.running ? "Syncing Photos…" : "Photo Sync…",
                                    systemImage: backup.errorCount > 0 ? "exclamationmark.triangle" : "photo.on.rectangle") {
-                                photoAccount = account
+                                openWindow(id: "photos", value: account.id)
                             }.tint(backup.errorCount > 0 ? .red : nil)
                         }
                         Button("Refresh") { Task { await refresh(account) } }
@@ -152,8 +191,14 @@ struct Accounts: View {
                         }
                     }
                     ScrollView {
-                        Text(pending?.text ?? "Checking…").frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                    }.frame(maxHeight: 80)
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(pending?.issues ?? []) { issue in
+                                issueRow(issue, conflict: pending?.conflicts[issue.id], account: account)
+                            }
+                            let text = pending?.text ?? "Checking…"
+                            if !text.isEmpty { Text(text).textSelection(.enabled) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: (pending?.issues.count ?? 0) > 1 ? 150 : 80)
                     Text("Recent activity").font(.headline)
                     ScrollView {
                         Text(activity.isEmpty ? "No recorded activity" : activity)
@@ -211,8 +256,10 @@ struct Accounts: View {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
-        .sheet(item: $photoAccount) { account in
-            if let backup = sync.backups[account.id] { PhotoBackupView(backup: backup) }
+        .sheet(item: $resolving) { conflict in
+            if let account = selected {
+                ConflictView(conflict: conflict) { try await sync.resolve(conflict, with: $0, in: account) }
+            }
         }
         .sheet(item: $editing) { account in
             Connect(account: account, existing: accounts.contains { $0.id == account.id }) {
@@ -224,10 +271,39 @@ struct Accounts: View {
                             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { account in
             Button("Remove Account", role: .destructive) { Task { await remove(account) } }
             Button("Cancel", role: .cancel) { removing = nil }
-        } message: { _ in Text("Downloaded files will be preserved locally. Remote files will stay in Nextcloud.") }
+        } message: { _ in Text("Downloaded files and photo backup history stay on this Mac. Re-adding the same account restores the history with automatic photo sync off. Remote files stay in Nextcloud.") }
         .alert("Drive for Nextcloud", isPresented: Binding(get: { !message.isEmpty }, set: { if !$0 { message = "" } })) {
             Button("OK") { message = "" }
         } message: { Text(message) }
+    }
+
+    private func issueRow(_ issue: SyncIssue, conflict: Conflict?, account: Account) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(issue.name).lineLimit(1).truncationMode(.middle)
+                Text(conflict == nil ? issue.message : "Changed on this Mac and on Nextcloud.")
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer()
+            if let conflict {
+                if conflict.choice == nil {
+                    Button("Resolve…") { resolving = conflict }
+                } else {
+                    Text("Resolving…").foregroundStyle(.secondary)
+                    Button("Try Again") { retry(account) }
+                }
+            } else if issue.kind == .signIn {
+                Button("Reconnect…") { editing = account }
+            } else {
+                Button("Try Again") { retry(account) }
+            }
+        }
+    }
+
+    private func retry(_ account: Account) {
+        Task {
+            do { try await sync.retry(account) } catch { message = error.localizedDescription }
+        }
     }
 
     private func storage(_ name: String, icon: String, value: String) -> some View {
@@ -282,10 +358,12 @@ struct Accounts: View {
                 }
             }
             try account.store(nil)
-            for suffix in ["index", "activity", "photos.sqlite", "account"] {
+            for suffix in ["index", "activity", "account"] {
                 let url = try account.file(suffix)
                 if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             }
+            try account.removeConflicts()
+            PhotoHistory(account).detach()
         } catch { message = error.localizedDescription }
         await load()
     }
@@ -348,6 +426,7 @@ struct Connect: View {
                 }
                 throw error
             }
+            if !existing { PhotoHistory(account).restore() }
             if let manager = NSFileProviderManager(for: account.domain) {
                 try await manager.signalErrorResolved(NSFileProviderError(.notAuthenticated))
                 try await manager.signalEnumerator(for: .workingSet)

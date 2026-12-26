@@ -15,9 +15,10 @@ targets:
   NCDrive:
     platform: macOS
     type: application
-    sources: [App, Shared]
+    sources: [App, Shared, Activity/PhotoSyncAttributes.swift]
     dependencies:
       - target: DriveProvider
+      - target: DriveActivity
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.ncdrive.mac
       CODE_SIGN_ENTITLEMENTS: App/Drive.entitlements
@@ -27,9 +28,26 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Drive for Nextcloud
+        NSSupportsLiveActivities: true
         NSPhotoLibraryUsageDescription: Drive for Nextcloud reads your original photos and videos to back them up to your selected Nextcloud account. It never changes or deletes items in Photos.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         DriveGroup: $(DRIVE_GROUP)
+  DriveActivity:
+    platform: macOS
+    type: app-extension
+    deploymentTarget: '27.3'
+    sources: [Activity]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.ncdrive.mac.activity
+      CODE_SIGN_ENTITLEMENTS: Activity/Activity.entitlements
+      APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: Activity/Info.plist
+      properties:
+        CFBundleDisplayName: Drive for Nextcloud
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
   DriveProvider:
     platform: macOS
     type: app-extension
