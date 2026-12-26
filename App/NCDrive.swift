@@ -77,6 +77,7 @@ struct Accounts: View {
     @State private var materializedRevision = 0
     @State private var selection: String?
     @State private var editing: Account?
+    @State private var photoAccount: Account?
     @State private var removing: Account?
     @State private var message = ""
     @State private var activity = ""
@@ -86,7 +87,7 @@ struct Accounts: View {
         NavigationSplitView {
             List(accounts, selection: $selection) { account in
                 Label(account.name, systemImage: registered.contains(account.id) ? "cloud" : "cloud.slash")
-                    .badge(sync.summaries[account.id]?.errors ?? 0)
+                    .badge(sync.errors(for: account.id))
                     .tag(account.id)
             }
             .navigationTitle("Accounts")
@@ -121,6 +122,12 @@ struct Accounts: View {
                     HStack {
                         Button("Open in Finder", systemImage: "folder") { account.openInFinder() }
                             .buttonStyle(.borderedProminent).disabled(!registered.contains(account.id))
+                        if let backup = sync.backups[account.id] {
+                            Button(backup.running ? "Syncing Photos…" : "Photo Sync…",
+                                   systemImage: backup.errorCount > 0 ? "exclamationmark.triangle" : "photo.on.rectangle") {
+                                photoAccount = account
+                            }.tint(backup.errorCount > 0 ? .red : nil)
+                        }
                         Button("Refresh") { Task { await refresh(account) } }
                         Spacer()
                         Menu("Account") {
@@ -204,6 +211,9 @@ struct Accounts: View {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+        .sheet(item: $photoAccount) { account in
+            if let backup = sync.backups[account.id] { PhotoBackupView(backup: backup) }
+        }
         .sheet(item: $editing) { account in
             Connect(account: account, existing: accounts.contains { $0.id == account.id }) {
                 await load()
@@ -265,13 +275,14 @@ struct Accounts: View {
     private func remove(_ account: Account) async {
         removing = nil
         do {
+            await sync.backups[account.id]?.disconnect()
             if try await NSFileProviderManager.domains().contains(where: { $0.identifier == account.domain.identifier }) {
                 if let url = try await NSFileProviderManager.remove(account.domain, mode: .preserveDownloadedUserData) {
                     message = "Preserved files at " + url.path
                 }
             }
             try account.store(nil)
-            for suffix in ["index", "activity", "account"] {
+            for suffix in ["index", "activity", "photos.sqlite", "account"] {
                 let url = try account.file(suffix)
                 if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             }

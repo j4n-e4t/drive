@@ -22,5 +22,7 @@
 	<string>1</string>
 	<key>DriveGroup</key>
 	<string>$(DRIVE_GROUP)</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Drive for Nextcloud reads your original photos and videos to back them up to your selected Nextcloud account. It never changes or deletes items in Photos.</string>
 </dict>
 </plist>

@@ -24,6 +24,14 @@ The server must accept the Nextcloud app password directly. Login redirects are 
 
 Online storage shows Nextcloud usage and quota. Local storage sums the logical sizes of downloaded files in the selected File Provider domain. This can differ from allocated APFS disk space. Measuring it does not open files.
 
+## Photo Sync
+
+Choose an account and open **Photo Sync**. **Sync Now** runs one backup. **Automatic photo sync** starts immediately and checks again 15 minutes after each run while the app is running. It is off by default for each account. Turning it off cancels the current run. **Stop** cancels only the current run. Closing the window leaves the app running in the menu bar.
+
+The app requests Photos permission only when starting a backup. It reads originals from the accessible system library, including hidden items, bursts, videos and both parts of Live Photos. iCloud may download originals. Backups go directly to `Apple Photos/YYYY/MM` (UTC) or `Apple Photos/Undated`. Only one asset per account is staged at a time. The File Provider extension has no Photos entitlement.
+
+This is a one-way backup. A per-account SQLite index skips completed assets and subsequent edits. Removing a photo from the library does not delete the backup. Removing an indexed backup in Finder deletes it from Nextcloud as usual and will not queue it for re-upload. On interrupted runs the app checks deterministic paths and file sizes, without comparing the entire contents. A different-sized existing file is reported and left untouched.
+
 ## Behaviour and limits
 
 - Enumeration requests metadata with PROPFIND. Opening a file requests its contents into a File Provider temporary URL and checks size and ETag. Finder handles ordinary downloads and eviction. **Always Keep Offline** sets an eager content policy. Children inherit their parent policy unless pinned independently. **Allow Automatic Removal** clears an explicit pin.

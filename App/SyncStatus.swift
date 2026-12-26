@@ -10,9 +10,21 @@ final class SyncStatus {
     }
 
     private(set) var summaries = [String: Summary]()
+    private(set) var backups = [String: PhotoBackup]()
     private var monitoring: Task<Void, Never>?
 
     func monitor(_ accounts: [Account]) {
+        let ids = Set(accounts.map(\.id))
+        for (id, backup) in backups where !ids.contains(id) {
+            backup.setAutomatic(false)
+            backups[id] = nil
+        }
+        for account in accounts where backups[account.id] == nil {
+            let backup = PhotoBackup(account: account)
+            backups[account.id] = backup
+            backup.onErrorsChanged = { [weak self] in self?.updateBadge() }
+            if backup.automatic { backup.start() }
+        }
         monitoring?.cancel()
         monitoring = Task { [weak self] in
             let notifications = NotificationCenter.default.notifications(named: .fileProviderPendingSetDidChange)
@@ -35,8 +47,18 @@ final class SyncStatus {
         }
         guard !Task.isCancelled else { return }
         summaries = next
+        updateBadge()
+    }
+
+    private func updateBadge() {
         NSApp.dockTile.badgeLabel = errorCount > 0 ? String(errorCount) : nil
     }
 
-    var errorCount: Int { summaries.values.reduce(0) { $0 + $1.errors } }
+    func errors(for id: String) -> Int {
+        (summaries[id]?.errors ?? 0) + (backups[id]?.errorCount ?? 0)
+    }
+
+    var errorCount: Int {
+        summaries.values.reduce(0) { $0 + $1.errors } + backups.values.reduce(0) { $0 + $1.errorCount }
+    }
 }

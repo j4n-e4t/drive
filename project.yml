@@ -20,12 +20,14 @@ targets:
       - target: DriveProvider
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.ncdrive.mac
+      CODE_SIGN_ENTITLEMENTS: App/Drive.entitlements
       PRODUCT_NAME: Drive for Nextcloud
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Drive for Nextcloud
+        NSPhotoLibraryUsageDescription: Drive for Nextcloud reads your original photos and videos to back them up to your selected Nextcloud account. It never changes or deletes items in Photos.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         DriveGroup: $(DRIVE_GROUP)
   DriveProvider:
