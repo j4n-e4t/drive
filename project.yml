@@ -1,0 +1,59 @@
+name: NCDrive
+options:
+  deploymentTarget:
+    macOS: '15.0'
+settings:
+  SWIFT_VERSION: '5.0'
+  DEVELOPMENT_TEAM: 43HS4Y378Z
+  CODE_SIGN_STYLE: Automatic
+  CURRENT_PROJECT_VERSION: 1
+  MARKETING_VERSION: 0.1.0
+  DRIVE_GROUP: $(DEVELOPMENT_TEAM).com.ncdrive.shared
+  CODE_SIGN_ENTITLEMENTS: Drive.entitlements
+  ENABLE_HARDENED_RUNTIME: YES
+targets:
+  NCDrive:
+    platform: macOS
+    type: application
+    sources: [App, Shared]
+    dependencies:
+      - target: DriveProvider
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.ncdrive.mac
+      PRODUCT_NAME: Drive for Nextcloud
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Drive for Nextcloud
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        DriveGroup: $(DRIVE_GROUP)
+  DriveProvider:
+    platform: macOS
+    type: app-extension
+    sources: [Provider, Shared, App/AppIcon.icon]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.ncdrive.mac.provider
+      APPLICATION_EXTENSION_API_ONLY: YES
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Provider/Info.plist
+      properties:
+        DriveGroup: $(DRIVE_GROUP)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleSymbolName: DriveSidebar
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).Provider
+          NSExtensionFileProviderSupportsEnumeration: true
+          NSExtensionFileProviderDocumentGroup: $(DRIVE_GROUP)
+          NSExtensionFileProviderAllowsUserControlledEviction: true
+          NSExtensionFileProviderActions:
+            - NSExtensionFileProviderActionIdentifier: pin
+              NSExtensionFileProviderActionName: Always Keep Offline
+              NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count > 0'
+            - NSExtensionFileProviderActionIdentifier: unpin
+              NSExtensionFileProviderActionName: Allow Automatic Removal
+              NSExtensionFileProviderActionActivationRule: 'fileproviderItems.@count > 0'
