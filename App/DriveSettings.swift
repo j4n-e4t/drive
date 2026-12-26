@@ -15,7 +15,7 @@ struct DriveSettings: View {
                     set: setStartAtLogin
                 ))
                 if status == .requiresApproval {
-                    Text("Allow Drive for Nextcloud in System Settings to finish enabling Start at Login.")
+                    Text("Allow Drive in System Settings to finish enabling Start at Login.")
                     Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
                 }
                 if let errorMessage {

@@ -35,7 +35,7 @@ struct Account: Codable, Identifiable {
 
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: id,
-         kSecAttrService as String: "NCDrive", kSecAttrAccessGroup as String: Self.group,
+         kSecAttrService as String: "Drive", kSecAttrAccessGroup as String: Self.group,
          kSecUseDataProtectionKeychain as String: true]
     }
 

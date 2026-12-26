@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Drive for Nextcloud</string>
+	<string>Drive</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -23,7 +23,7 @@
 	<key>DriveGroup</key>
 	<string>$(DRIVE_GROUP)</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Drive for Nextcloud reads your original photos and videos to back them up to your selected Nextcloud account. It never changes or deletes items in Photos.</string>
+	<string>Drive reads your original photos and videos to back them up to your selected Nextcloud account. It never changes or deletes items in Photos.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 </dict>

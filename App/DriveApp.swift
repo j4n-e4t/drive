@@ -21,14 +21,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct NCDrive: App {
+struct DriveApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var accounts = [Account]()
     @State private var sync = SyncStatus()
     @State private var registered = Set<String>()
 
     var body: some Scene {
-        Window("Drive for Nextcloud", id: "accounts") {
+        Window("Drive", id: "accounts") {
             Accounts(accounts: $accounts, registered: $registered, sync: sync).frame(minWidth: 720, minHeight: 490)
         }.defaultSize(width: 820, height: 560)
         WindowGroup("Photo Sync", id: "photos", for: String.self) { $account in
@@ -42,7 +42,7 @@ struct NCDrive: App {
             DriveMenu(accounts: accounts.filter { registered.contains($0.id) }, sync: sync)
         } label: {
             Image(systemName: sync.errorCount > 0 ? "exclamationmark.icloud" : "icloud")
-                .accessibilityLabel(sync.errorCount > 0 ? "Drive for Nextcloud · Sync error" : "Drive for Nextcloud")
+                .accessibilityLabel(sync.errorCount > 0 ? "Drive · Sync error" : "Drive")
         }
     }
 }
@@ -73,7 +73,7 @@ private struct DriveMenu: View {
         if sync.errorCount > 0 {
             Text("Sync errors: \(sync.errorCount)")
         }
-        Button("Show Drive for Nextcloud") {
+        Button("Show Drive") {
             openWindow(id: "accounts")
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -86,7 +86,7 @@ private struct DriveMenu: View {
         Divider()
         SettingsLink { Text("Settings…") }
         Divider()
-        Button("Quit Drive for Nextcloud") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        Button("Quit Drive") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
 
@@ -207,7 +207,7 @@ struct Accounts: View {
                 }.padding(24)
             } else {
                 ContentUnavailableView {
-                    Label("Drive for Nextcloud", systemImage: "externaldrive.badge.icloud")
+                    Label("Drive", systemImage: "externaldrive.badge.icloud")
                 } description: { Text("Connect an account to browse its files in Finder.") }
                 actions: {
                     Button("Add Account…") {
@@ -272,7 +272,7 @@ struct Accounts: View {
             Button("Remove Account", role: .destructive) { Task { await remove(account) } }
             Button("Cancel", role: .cancel) { removing = nil }
         } message: { _ in Text("Downloaded files and photo backup history stay on this Mac. Re-adding the same account restores the history with automatic photo sync off. Remote files stay in Nextcloud.") }
-        .alert("Drive for Nextcloud", isPresented: Binding(get: { !message.isEmpty }, set: { if !$0 { message = "" } })) {
+        .alert("Drive", isPresented: Binding(get: { !message.isEmpty }, set: { if !$0 { message = "" } })) {
             Button("OK") { message = "" }
         } message: { Text(message) }
     }

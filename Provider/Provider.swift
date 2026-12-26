@@ -15,7 +15,7 @@ final class Provider: NSObject, NSFileProviderReplicatedExtension, NSFileProvide
 
     private func signal() {
         store.manager?.signalEnumerator(for: .workingSet) { error in
-            if let error { NSLog("NCDrive refresh failed (%ld)", (error as NSError).code) }
+            if let error { NSLog("Drive refresh failed (%ld)", (error as NSError).code) }
         }
     }
 

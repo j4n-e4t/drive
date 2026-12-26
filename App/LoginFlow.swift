@@ -96,7 +96,7 @@ struct LoginFlow: Sendable {
         if body != nil { request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type") }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         // Names the app password in the user's Nextcloud security settings.
-        request.setValue("Drive for Nextcloud (macOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Drive (macOS)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (data, http.statusCode)

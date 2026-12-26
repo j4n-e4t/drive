@@ -17,7 +17,7 @@ private final class Server: URLProtocol {
         let auth = request.value(forHTTPHeaderField: "Authorization")
         switch (request.httpMethod!, url.path) {
         case ("POST", "/nc/index.php/login/v2"):
-            precondition(auth == nil && request.value(forHTTPHeaderField: "User-Agent") == "Drive for Nextcloud (macOS)")
+            precondition(auth == nil && request.value(forHTTPHeaderField: "User-Agent") == "Drive (macOS)")
             code = Self.startStatus
             body = #"{"poll":{"token":"a+b/c=&d","endpoint":"\#(Self.endpoint)"},"login":"https:\/\/cloud.example.org\/nc\/login\/v2\/flow\/x"}"#
         case ("POST", "/nc/login/v2/poll"):

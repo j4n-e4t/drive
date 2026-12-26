@@ -19,7 +19,7 @@ final class Store {
         events.insert("\(Date().formatted())  \(message)", at: 0)
         events = Array(events.prefix(100))
         do { try events.joined(separator: "\n").write(to: account.file("activity"), atomically: true, encoding: .utf8) }
-        catch { NSLog("NCDrive activity write failed (%ld)", (error as NSError).code) }
+        catch { NSLog("Drive activity write failed (%ld)", (error as NSError).code) }
     }
 
     @discardableResult
