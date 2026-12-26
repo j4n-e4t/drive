@@ -357,6 +357,7 @@ struct Accounts: View {
                     message = "Preserved files at " + url.path
                 }
             }
+            if let credentials = try? account.credentials() { await account.revoke(credentials) }
             try account.store(nil)
             for suffix in ["index", "activity", "account"] {
                 let url = try account.file(suffix)
@@ -375,64 +376,118 @@ struct Connect: View {
     let existing: Bool
     let connected: () async -> Void
     @State private var server = ""
-    @State private var secrets = Credentials(password: "")
-    @State private var busy = false
+    @State private var task: Task<Void, Never>?
+    @State private var login: URL?
     @State private var errorText = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(existing ? "Reconnect account" : "Add Nextcloud account").font(.title2.bold())
             Form {
-                Group {
-                    TextField("Finder name", text: $account.name, prompt: Text("Personal"))
-                    TextField("Server", text: $server, prompt: Text("https://cloud.example.com"))
-                    TextField("User ID", text: $account.user)
-                }.disabled(existing)
-                SecureField("App password", text: $secrets.password)
+                TextField("Finder name", text: $account.name, prompt: Text("Personal"))
+                TextField("Server", text: $server, prompt: Text(verbatim: "https://cloud.example.com"))
+            }.disabled(existing || task != nil)
+            if let login {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Sign in and grant access in your browser. This window continues on its own.")
+                    HStack {
+                        Button("Open Browser Again") { NSWorkspace.shared.open(login) }
+                        Button("Copy Link") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(login.absoluteString, forType: .string)
+                        }
+                    }
+                }
+            } else if task == nil {
+                Text(existing ? "Sign in as “\(account.user)” in your browser." : "You sign in with your browser. This app never sees your password.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
-            if !errorText.isEmpty { Text(errorText).foregroundStyle(.red).textSelection(.enabled) }
+            if !errorText.isEmpty {
+                Text(errorText).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
-                if busy { ProgressView().controlSize(.small) }
+                if task != nil { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Connect") { Task { await connect() } }.keyboardShortcut(.defaultAction)
-                    .disabled(account.name.isEmpty || account.user.isEmpty || secrets.password.isEmpty)
+                Button("Cancel") { task?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Sign In…") { task = Task { await connect(); task = nil } }.keyboardShortcut(.defaultAction)
+                    .disabled(task != nil || account.name.isEmpty || server.isEmpty)
             }
-        }.padding(24).frame(width: 480).disabled(busy).interactiveDismissDisabled(busy)
+        }.padding(24).frame(width: 480).interactiveDismissDisabled(task != nil)
             .onAppear { if existing { server = account.server.absoluteString } }
+            .onDisappear { task?.cancel() }
     }
 
     private func connect() async {
-        busy = true
-        defer { busy = false }
+        errorText = ""
+        defer { login = nil }
+        // An app password the server already created but that nothing uses yet.
+        var unused: DAV?
         do {
-            guard let url = URL(string: server) else { throw DriveError("Invalid server URL") }
-            account.server = url
-            let root = try await DAV(account: account, secrets: secrets).list([], parent: Entry.root, children: false)
-            guard root[0].folder else { throw DriveError("Expected a Nextcloud folder") }
+            let address = existing ? account.server : try LoginFlow.address(server)
             let domains = try await NSFileProviderManager.domains()
             guard !domains.contains(where: { $0.displayName == account.domain.displayName && $0.identifier != account.domain.identifier })
             else { throw DriveError("Choose a unique Finder name.") }
-            try account.store(secrets)
+
+            let flow = LoginFlow(server: address)
+            let request = try await flow.start()
+            try Task.checkCancellation()
+            login = request.login
+            NSWorkspace.shared.open(request.login)
+            let grant = try await flow.wait(for: request)
+            login = nil
+            NSApp.activate(ignoringOtherApps: true)
+
+            var next = account
+            if !existing { next.server = grant.server }
+            let secrets = Credentials(password: grant.appPassword, login: grant.loginName)
+            unused = DAV(account: next, secrets: secrets)
+            next.user = try await DAV(account: next, secrets: secrets).userID()
+            guard !existing || next.user == account.user else {
+                throw DriveError("You signed in as “\(next.user)”, but this location belongs to “\(account.user)”. Sign out in the browser and try again.")
+            }
+            let root = try await DAV(account: next, secrets: secrets).list([], parent: Entry.root, children: false)
+            guard root[0].folder else { throw DriveError("Expected a Nextcloud folder") }
+            try Task.checkCancellation()
+
+            let previous = existing ? try? account.credentials() : nil
+            try next.store(secrets)
+            if existing { unused = nil }
             do {
-                try JSONEncoder().encode(account).write(to: account.file("account"), options: .atomic)
-                if !domains.contains(where: { $0.identifier == account.domain.identifier }) {
-                    try await NSFileProviderManager.add(account.domain)
+                try JSONEncoder().encode(next).write(to: next.file("account"), options: .atomic)
+                if !domains.contains(where: { $0.identifier == next.domain.identifier }) {
+                    try await NSFileProviderManager.add(next.domain)
                 }
             } catch {
                 if !existing {
-                    try account.store(nil)
-                    try? FileManager.default.removeItem(at: account.file("account"))
+                    try next.store(nil)
+                    try? FileManager.default.removeItem(at: next.file("account"))
                 }
                 throw error
             }
-            if !existing { PhotoHistory(account).restore() }
-            if let manager = NSFileProviderManager(for: account.domain) {
+            unused = nil
+            account = next
+            if !existing { PhotoHistory(next).restore() }
+            if let previous { await next.revoke(previous) }
+            if let manager = NSFileProviderManager(for: next.domain) {
                 try await manager.signalErrorResolved(NSFileProviderError(.notAuthenticated))
                 try await manager.signalEnumerator(for: .workingSet)
             }
             await connected()
             dismiss()
-        } catch { errorText = error.localizedDescription }
+        } catch {
+            // Not part of this task, which may be cancelled.
+            if let unused { Task.detached { try? await unused.revokeAppPassword() } }
+            if !Task.isCancelled { errorText = error.localizedDescription }
+        }
+    }
+}
+
+private extension Account {
+    /// Deletes an app password on the server, unless the user created it and may use it elsewhere.
+    /// The account is removed or replaced even if that fails.
+    func revoke(_ credentials: Credentials) async {
+        guard credentials.login != nil else { return }
+        do { try await DAV(account: self, secrets: credentials).revokeAppPassword() }
+        catch { NSLog("App password was not revoked (%ld)", (error as NSError).code) }
     }
 }

@@ -18,9 +18,11 @@ xcodebuild -project NCDrive.xcodeproj -scheme NCDrive CODE_SIGNING_ALLOWED=NO bu
 
 For Finder testing, open the generated project in Xcode. Both targets require valid Mac development signing, distinct bundle IDs and matching shared App Group and Keychain entitlements. Edit the team and bundle settings in `project.yml` and regenerate if needed. Install the signed app in Applications, launch it and enable its File Provider extension in System Settings if prompted.
 
-Enter the Nextcloud installation URL, including any installation subpath, the account's user ID and an app password. Give each location a distinct name. The app probes the DAV root before saving credentials. Reconnect uses the same server, user and domain and replaces the credentials.
+Enter the Nextcloud address, including any installation subpath, and give each location a distinct name. **Sign In…** starts [Login Flow v2](https://docs.nextcloud.com/server/latest/developer_manual/client_apis/LoginFlow/index.html): you sign in with your default browser and Nextcloud creates an app password named “Drive for Nextcloud (macOS)”. The app polls for it for up to 20 minutes, asks the server for the user ID, which can differ from the login name, and probes the DAV root before saving anything. The sign-in addresses returned by the server must use HTTPS and the same host.
 
-The server must accept the Nextcloud app password directly. Login redirects are rejected. Closing the window leaves Drive for Nextcloud in the menu bar. Use the cloud menu to reopen it, open a connected location in Finder or quit.
+Reconnect keeps the server, user and domain and replaces the app password. It rejects a sign-in as another user. Removing or reconnecting an account deletes its old app password on the server if it came from the login flow. Accounts added earlier keep working with the app password you entered, and the app never deletes that one.
+
+The server must accept the app password directly. Redirects are rejected. Closing the window leaves Drive for Nextcloud in the menu bar. Use the cloud menu to reopen it, open a connected location in Finder or quit.
 
 Online storage shows Nextcloud usage and quota. Local storage sums the logical sizes of downloaded files in the selected File Provider domain. This can differ from allocated APFS disk space. Measuring it does not open files.
 

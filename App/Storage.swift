@@ -21,19 +21,18 @@ extension DAV {
     }
 
     func quota() async throws -> Quota {
-        var req = try request("GET", [])
-        req.url = account.server.appendingPathComponent("ocs/v2.php/cloud/user")
-            .appending(queryItems: [.init(name: "format", value: "json")])
-        req.setValue("true", forHTTPHeaderField: "OCS-APIRequest")
-        let (data, response) = try await session.data(for: req)
-        _ = try Self.check(response, allowed: [200])
-        struct Response: Decodable {
-            struct Body: Decodable {
-                struct User: Decodable { let quota: Quota }
-                let data: User
-            }
-            let ocs: Body
-        }
-        return try JSONDecoder().decode(Response.self, from: data).ocs.data.quota
+        struct User: Decodable { let quota: Quota }
+        return try await currentUser(User.self).quota
     }
+
+    func currentUser<User: Decodable>(_ type: User.Type) async throws -> User {
+        let (data, response) = try await session.data(for: ocs("GET", "cloud/user"))
+        _ = try Self.check(response, allowed: [200])
+        return try JSONDecoder().decode(OCS<User>.self, from: data).ocs.data
+    }
+}
+
+private struct OCS<Content: Decodable>: Decodable {
+    struct Body: Decodable { let data: Content }
+    let ocs: Body
 }

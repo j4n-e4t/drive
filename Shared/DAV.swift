@@ -44,7 +44,7 @@ struct DAV: Sendable {
     let account: Account
     let secrets: Credentials
     var session = DAV.transport
-    private static let transport: URLSession = {
+    static let transport: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCredentialStorage = nil
         config.httpCookieStorage = nil
@@ -52,24 +52,43 @@ struct DAV: Sendable {
         return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     }()
 
-    func url(_ path: [String]) throws -> URL {
+    private func base() throws -> URL {
         let base = account.server
         guard base.scheme?.lowercased() == "https", base.host != nil, base.user == nil,
-              base.password == nil, base.query == nil, base.fragment == nil,
-              !account.user.contains(":") else { throw DriveError("Use the HTTPS Nextcloud base URL and user ID.") }
-        return try ([account.user] + path).reduce(base.appendingPathComponent("remote.php/dav/files")) {
+              base.password == nil, base.query == nil, base.fragment == nil
+        else { throw DriveError("Invalid Nextcloud address") }
+        return base
+    }
+
+    func url(_ path: [String]) throws -> URL {
+        try ([account.user] + path).reduce(base().appendingPathComponent("remote.php/dav/files")) {
             guard validName($1) else { throw DriveError("Invalid WebDAV path component") }
             return $0.appendingPathComponent($1, isDirectory: false)
         }
     }
 
     func request(_ method: String, _ path: [String], match: String? = nil) throws -> URLRequest {
-        var request = URLRequest(url: try url(path), cachePolicy: .reloadIgnoringLocalCacheData)
+        var request = try signed(method, url(path))
+        request.setValue(match, forHTTPHeaderField: "If-Match")
+        return request
+    }
+
+    /// A request to the account API, which works before the user ID is known.
+    func ocs(_ method: String, _ path: String) throws -> URLRequest {
+        var request = try signed(method, base().appendingPathComponent("ocs/v2.php").appendingPathComponent(path)
+            .appending(queryItems: [.init(name: "format", value: "json")]))
+        request.setValue("true", forHTTPHeaderField: "OCS-APIRequest")
+        return request
+    }
+
+    private func signed(_ method: String, _ url: URL) throws -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = method
         request.httpShouldHandleCookies = false
-        let auth = Data("\(account.user):\(secrets.password)".utf8).base64EncodedString()
+        let login = secrets.login ?? account.user
+        guard !login.contains(":") else { throw DriveError("Sign in with a user name without a colon.") }
+        let auth = Data("\(login):\(secrets.password)".utf8).base64EncodedString()
         request.setValue("Basic " + auth, forHTTPHeaderField: "Authorization")
-        request.setValue(match, forHTTPHeaderField: "If-Match")
         return request
     }
 

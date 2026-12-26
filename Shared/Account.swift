@@ -46,7 +46,8 @@ struct Account: Codable, Identifiable {
         guard SecItemCopyMatching(lookup as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data else { throw NSFileProviderError(.notAuthenticated) }
         let credentials = try JSONDecoder().decode(Credentials.self, from: data)
-        if migrate, let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any], fields.count > 1 {
+        if migrate, let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+           !Set(fields.keys).isSubset(of: ["password", "login"]) {
             try store(credentials)
         }
         return credentials
@@ -73,6 +74,9 @@ struct Account: Codable, Identifiable {
 
 struct Credentials: Codable {
     var password: String
+    /// The name to sign in with, which can differ from the user ID. Only set for an app
+    /// password from the login flow. Older accounts use one the user created themselves.
+    var login: String?
 }
 
 struct DriveError: LocalizedError {
