@@ -23,12 +23,20 @@ extension NSFileProviderManager {
     }
 }
 
+struct LocalFile: Identifiable {
+    let id: NSFileProviderItemIdentifier
+    let name: String
+    let parent: NSFileProviderItemIdentifier
+    let bytes: Int64
+}
+
 final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
     private let enumerator: NSFileProviderEnumerator
     private let local: Bool
     private let manager: NSFileProviderManager
-    private var missingSizes = [NSFileProviderItemIdentifier]()
-    private var bytes: Int64 = 0
+    private var missingSizes = [(NSFileProviderItemIdentifier, NSFileProviderItemIdentifier)]()
+    private var folders = [NSFileProviderItemIdentifier: (name: String, parent: NSFileProviderItemIdentifier)]()
+    private(set) var files = [LocalFile]()
     private(set) var errors = 0
     private(set) var issues = [SyncIssue]()
     private var rows = [String]()
@@ -50,11 +58,16 @@ final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
     func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
         for item in updatedItems {
             if local {
-                guard item.contentType != .folder, item.itemIdentifier != .rootContainer else { continue }
+                guard item.itemIdentifier != .rootContainer else { continue }
+                if item.contentType == .folder {
+                    folders[item.itemIdentifier] = (item.filename, item.parentItemIdentifier)
+                    continue
+                }
                 if let size = item.documentSize ?? nil, size.int64Value > 0 {
-                    bytes += size.int64Value
+                    files.append(LocalFile(id: item.itemIdentifier, name: item.filename,
+                                           parent: item.parentItemIdentifier, bytes: size.int64Value))
                 } else {
-                    missingSizes.append(item.itemIdentifier)
+                    missingSizes.append((item.itemIdentifier, item.parentItemIdentifier))
                 }
                 continue
             }
@@ -84,7 +97,7 @@ final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
         if local {
             Task {
                 do {
-                    for id in missingSizes {
+                    for (id, parent) in missingSizes {
                         let url = try await manager.visibleURL(for: id)
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -93,16 +106,31 @@ final class DomainSummary: NSObject, NSFileProviderEnumerationObserver {
                             throw POSIXError(.init(rawValue: errno) ?? .EIO)
                         }
                         if info.st_mode & S_IFMT == S_IFREG && info.st_flags & UInt32(SF_DATALESS) == 0 {
-                            bytes += info.st_size
+                            files.append(LocalFile(id: id, name: url.lastPathComponent, parent: parent, bytes: info.st_size))
                         }
                     }
-                    finish(bytes == 0 ? "0 KB" : bytes.formatted(.byteCount(style: .file)))
-                } catch { finish("Unavailable") }
+                    files.sort { $0.bytes == $1.bytes ? $0.name < $1.name : $0.bytes > $1.bytes }
+                    finish(storageSize(files.reduce(0) { $0 + $1.bytes }))
+                } catch {
+                    errors += 1
+                    finish("Unavailable")
+                }
             }
             return
         }
         if (enumerator as? NSFileProviderPendingSetEnumerator)?.isMaximumSizeReached == true { rows.append("More items pending…") }
         finish(rows.isEmpty && issues.isEmpty ? "No pending items reported" : rows.joined(separator: "\n"))
+    }
+
+    func folderPath(for file: LocalFile) -> String {
+        var parts = [String]()
+        var id = file.parent
+        while id != .rootContainer, let folder = folders[id], parts.count < folders.count {
+            parts.append(folder.name)
+            id = folder.parent
+        }
+        if id != .rootContainer { parts.append("…") }
+        return parts.reversed().joined(separator: " / ")
     }
 
     func finishEnumeratingWithError(_ error: Error) {

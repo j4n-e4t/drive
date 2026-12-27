@@ -13,6 +13,7 @@ final class SyncStatus {
 
     private(set) var summaries = [String: Summary]()
     private(set) var backups = [String: PhotoBackup]()
+    private(set) var requestingSync = false
     private var monitoring: Task<Void, Never>?
 
     func monitor(_ accounts: [Account]) {
@@ -39,13 +40,27 @@ final class SyncStatus {
         }
     }
 
+    func syncAll(_ accounts: [Account]) async {
+        guard !requestingSync else { return }
+        requestingSync = true
+        defer { requestingSync = false }
+        var failures = [String]()
+        for account in accounts {
+            backups[account.id]?.start(manually: true)
+            do { try await retry(account, includeRoot: true) }
+            catch { failures.append("\(account.name) · \(error.localizedDescription)") }
+        }
+        if !failures.isEmpty { NSApp.presentError(DriveError(failures.joined(separator: "\n"))) }
+    }
+
     /// macOS leaves a failed change alone until it hears that the cause is gone.
-    func retry(_ account: Account) async throws {
+    func retry(_ account: Account, includeRoot: Bool = false) async throws {
         guard let manager = NSFileProviderManager(for: account.domain) else { throw DriveError("Domain unavailable") }
         for code in [NSFileProviderError.cannotSynchronize, .serverUnreachable, .insufficientQuota, .notAuthenticated] {
             try await manager.signalErrorResolved(NSFileProviderError(code))
         }
         try await manager.signalEnumerator(for: .workingSet)
+        if includeRoot { try await manager.signalEnumerator(for: .rootContainer) }
     }
 
     func resolve(_ conflict: Conflict, with choice: Conflict.Choice, in account: Account) async throws {

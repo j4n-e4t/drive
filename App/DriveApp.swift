@@ -77,6 +77,9 @@ private struct DriveMenu: View {
             openWindow(id: "accounts")
             NSApp.activate(ignoringOtherApps: true)
         }
+        Button("Sync All") {
+            Task { await sync.syncAll(accounts) }
+        }.disabled(accounts.isEmpty || sync.requestingSync)
         if !accounts.isEmpty {
             Divider()
             ForEach(accounts) { account in
@@ -91,6 +94,8 @@ private struct DriveMenu: View {
 }
 
 private extension Account {
+    var iconKey: String { "sidebarIcon." + id }
+
     func openInFinder() {
         Task { @MainActor in
             do {
@@ -104,6 +109,50 @@ private extension Account {
     }
 }
 
+private struct AccountLabel: View {
+    let account: Account
+    let connected: Bool
+    @AppStorage private var icon: String
+
+    init(account: Account, connected: Bool) {
+        self.account = account
+        self.connected = connected
+        _icon = AppStorage(wrappedValue: "cloud", account.iconKey)
+    }
+
+    var body: some View {
+        Label(account.name, systemImage: connected ? icon : "cloud.slash")
+            .contextMenu { AccountIconMenu(account: account) }
+    }
+}
+
+private struct AccountIconMenu: View {
+    @AppStorage private var icon: String
+
+    init(account: Account) {
+        _icon = AppStorage(wrappedValue: "cloud", account.iconKey)
+    }
+
+    var body: some View {
+        Menu("Sidebar Icon") {
+            Picker("Sidebar Icon", selection: $icon) {
+                Label("Cloud (Default)", systemImage: "cloud").tag("cloud")
+                Label("Personal", systemImage: "person").tag("person")
+                Label("Home", systemImage: "house").tag("house")
+                Label("Family", systemImage: "person.2").tag("person.2")
+                Label("Work", systemImage: "briefcase").tag("briefcase")
+                Label("University", systemImage: "graduationcap").tag("graduationcap")
+                Label("Books", systemImage: "books.vertical").tag("books.vertical")
+                Label("Organisation", systemImage: "building.2").tag("building.2")
+                Label("Folder", systemImage: "folder").tag("folder")
+                Label("Server", systemImage: "server.rack").tag("server.rack")
+                Label("Photos", systemImage: "photo").tag("photo")
+                Label("Star", systemImage: "star").tag("star")
+            }.pickerStyle(.inline)
+        }
+    }
+}
+
 struct Accounts: View {
     @Environment(\.openWindow) private var openWindow
     @Binding var accounts: [Account]
@@ -112,6 +161,8 @@ struct Accounts: View {
     @State private var avatar: NSImage?
     @State private var online = "Checking…"
     @State private var local = "Checking…"
+    @State private var localSummary: DomainSummary?
+    @State private var showingStorage = false
     @State private var revision = 0
     @State private var materializedRevision = 0
     @State private var selection: String?
@@ -125,7 +176,7 @@ struct Accounts: View {
     var body: some View {
         NavigationSplitView {
             List(accounts, selection: $selection) { account in
-                Label(account.name, systemImage: registered.contains(account.id) ? "cloud" : "cloud.slash")
+                AccountLabel(account: account, connected: registered.contains(account.id))
                     .badge(sync.errors(for: account.id))
                     .tag(account.id)
             }
@@ -170,6 +221,8 @@ struct Accounts: View {
                         Button("Refresh") { Task { await refresh(account) } }
                         Spacer()
                         Menu("Account") {
+                            AccountIconMenu(account: account)
+                            Divider()
                             Button("Reconnect…") { editing = account }
                             Button("Remove…", role: .destructive) { removing = account }
                         }.fixedSize()
@@ -180,6 +233,9 @@ struct Accounts: View {
                         storage("Online storage", icon: "icloud", value: online)
                         storage("Local storage", icon: "internaldrive", value: local)
                             .help("Total size of downloaded files in this account")
+                        Button("Details…") { showingStorage = true }
+                            .disabled(localSummary == nil)
+                            .accessibilityLabel("Local storage details")
                     }
                     Divider()
                     let pending = sync.summaries[account.id]
@@ -237,14 +293,17 @@ struct Accounts: View {
         }
         .task(id: "\(selection ?? "")-\(revision)-\(materializedRevision)") {
             local = "Checking…"
+            localSummary = nil
             guard let selected, let manager = NSFileProviderManager(for: selected.domain) else {
                 local = "Unavailable"
                 return
             }
             while !Task.isCancelled {
-                let usage = await DomainSummary(manager: manager, local: true).read()
+                let reader = DomainSummary(manager: manager, local: true)
+                let usage = await reader.read()
                 guard !Task.isCancelled else { return }
                 local = usage
+                localSummary = reader.errors == 0 ? reader : nil
                 try? await Task.sleep(for: .seconds(60))
             }
         }
@@ -254,6 +313,11 @@ struct Accounts: View {
             while !Task.isCancelled {
                 activity = (try? String(contentsOf: selected.file("activity"), encoding: .utf8)) ?? ""
                 try? await Task.sleep(for: .seconds(5))
+            }
+        }
+        .sheet(isPresented: $showingStorage) {
+            if let selected {
+                LocalStorageView(account: selected, total: local, summary: localSummary)
             }
         }
         .sheet(item: $resolving) { conflict in
@@ -364,6 +428,7 @@ struct Accounts: View {
                 if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             }
             try account.removeConflicts()
+            UserDefaults.standard.removeObject(forKey: account.iconKey)
             PhotoHistory(account).detach()
         } catch { message = error.localizedDescription }
         await load()

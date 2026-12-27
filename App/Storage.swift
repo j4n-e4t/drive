@@ -5,9 +5,21 @@ struct Quota: Decodable {
     let total: Int64
 
     var summary: String {
-        let usage = used.formatted(.byteCount(style: .file))
-        return total > 0 ? "\(usage) of \(total.formatted(.byteCount(style: .file)))" : "\(usage) used"
+        let usage = storageSize(used)
+        return total > 0 ? "\(usage) of \(storageSize(total))" : "\(usage) used"
     }
+}
+
+// Nextcloud labels powers of 1024 as KB, MB, GB, etc.
+func storageSize(_ bytes: Int64) -> String {
+    var value = Double(bytes)
+    var unit = "B"
+    for next in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        guard value >= 1024 else { break }
+        value /= 1024
+        unit = next
+    }
+    return value.formatted(.number.precision(.fractionLength(0...1))) + " " + unit
 }
 
 extension DAV {
