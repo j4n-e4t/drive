@@ -107,7 +107,14 @@ impl Desk {
         replica.pending().next().is_none() && replica.tombs.is_empty()
     }
 
-    async fn synced(&self) { eventually("everything is uploaded", || self.idle()).await; }
+    async fn synced(&self) {
+        for _ in 0..1000 {
+            if self.idle() { return; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let calls = self.cloud.state().calls.clone();
+        panic!("Not uploaded: {:?} after {:?}", self.domain.pending(), &calls[calls.len().saturating_sub(30)..]);
+    }
 
     /// All paths, with the contents of files.
     async fn tree(&self) -> Vec<(String, Option<String>)> {

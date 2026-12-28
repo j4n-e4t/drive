@@ -235,7 +235,7 @@ impl State {
                 if self.files.contains_key(&target) { return Reply::code(412); }
                 if target.starts_with(&format!("{path}/")) { return Reply::code(403); }
                 let parent = target.rfind('/').map_or("", |slash| &target[..slash]);
-                if !self.files.contains_key(parent) { return Reply::code(409); }
+                if !self.files.get(parent).is_some_and(|parent| parent.body.is_none()) { return Reply::code(409); }
                 self.rename(&path, &target);
                 Reply::code(201)
             }

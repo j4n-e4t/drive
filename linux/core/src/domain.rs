@@ -5,7 +5,7 @@ use crate::conflict::Conflict;
 use crate::content::{Content, Plan};
 use crate::dav::{Dav, Entry, now, transport};
 use crate::error::{DavConflict, Error, Result, fail};
-use crate::replica::{Job, Next, Node, ROOT, Replica, Work, errno, unavailable};
+use crate::replica::{Job, Next, Node, ROOT, Replica, Tomb, Work, errno, unavailable};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 const POLL: Duration = Duration::from_secs(60);
 /// Opening a folder looks for remote changes if the last look is older than this.
 const FRESH: Duration = Duration::from_secs(10);
+/// Changes that are sent at the same time.
+const UPLOADS: usize = 4;
 
 #[derive(Default)]
 struct Status {
@@ -130,10 +132,13 @@ impl Domain {
     fn note_failure(&self, error: &Error) -> Option<Instant> {
         let mut status = self.status();
         match error {
-            Error::Network { .. } | Error::ServerUnreachable => {
-                let delay = Duration::from_secs(5 << status.failures.min(4)).min(POLL);
-                status.failures += 1;
-                status.hold = Some(Instant::now() + delay);
+            Error::Network { .. } | Error::ServerUnreachable | Error::Keyring(_) => {
+                // Requests that run at the same time fail together.
+                if status.hold.is_none_or(|hold| hold <= Instant::now()) {
+                    let delay = Duration::from_secs(5 << status.failures.min(4)).min(POLL);
+                    status.failures += 1;
+                    status.hold = Some(Instant::now() + delay);
+                }
                 status.hold
             }
             Error::NotAuthenticated(401) => { status.signed_out = true; None }
@@ -434,13 +439,14 @@ impl Domain {
     // MARK: Uploads
 
     async fn run_uploads(self: Arc<Self>) {
+        let mut running = tokio::task::JoinSet::new();
         while !self.stop.is_cancelled() {
             let (hold, signed_out) = {
                 let status = self.status();
                 (status.hold.filter(|hold| *hold > Instant::now()), status.signed_out)
             };
             let next = match hold {
-                _ if signed_out => Next::Idle,
+                _ if signed_out || running.len() >= UPLOADS => Next::Idle,
                 Some(hold) => Next::At(hold),
                 None => {
                     let mut replica = self.replica();
@@ -450,19 +456,21 @@ impl Domain {
                 }
             };
             let wait = match next {
-                Next::Run(work) => { self.perform(work).await; continue; }
+                Next::Run(work) => { running.spawn(self.clone().perform(work)); continue; }
                 Next::At(time) => time,
                 Next::Idle => Instant::now() + Duration::from_secs(3600),
             };
             tokio::select! {
                 () = tokio::time::sleep_until(wait.into()) => {}
                 () = self.uploads.notified() => {}
-                () = self.stop.cancelled() => return,
+                Some(_) = running.join_next() => {}
+                () = self.stop.cancelled() => {}
             }
         }
+        while running.join_next().await.is_some() {}
     }
 
-    async fn perform(&self, work: Work) {
+    async fn perform(self: Arc<Self>, work: Work) {
         let label = match &work {
             Work::Delete(_, tomb) => format!("Delete {}", tomb.version.name),
             Work::Change(job) if job.remote.is_none() => format!("Create {}", job.name),
@@ -471,10 +479,11 @@ impl Domain {
         self.log(&format!("Started · {label}"));
         let error = match work {
             Work::Delete(id, tomb) => {
-                let result = async {
-                    let entry = self.entry(&id)?;
-                    self.dav().await?.delete(&entry, &tomb.version, false).await
-                }.await;
+                let mut result = self.delete(&id, &tomb).await;
+                if result == Err(Error::NoSuchItem) && self.entry(&id).is_ok() {
+                    // Deleted, or moved by another client since the last refresh.
+                    result = match self.refresh().await { Ok(()) => self.delete(&id, &tomb).await, error => error };
+                }
                 let error = result.clone().err().filter(|error| *error != Error::NoSuchItem);
                 let retry = error.as_ref().and_then(|error| self.note_failure(error));
                 if error.is_none() { self.account.remove_conflict(&id); }
@@ -499,6 +508,11 @@ impl Domain {
             Some(Error::Interrupted) => {}
             Some(error) => self.log(&format!("{label} · {error}")),
         }
+    }
+
+    async fn delete(&self, id: &str, tomb: &Tomb) -> Result<()> {
+        let entry = self.entry(id)?;
+        self.dav().await?.delete(&entry, &tomb.version, false).await
     }
 
     fn finish(&self, job: &Job, result: Result<Outcome>) -> Option<Error> {
@@ -703,7 +717,7 @@ impl Domain {
             match result {
                 Ok(()) => {}
                 // The next refresh starts this again.
-                Err(Error::Network { .. } | Error::ServerUnreachable | Error::NotAuthenticated(401)) => return,
+                Err(Error::Network { .. } | Error::ServerUnreachable | Error::Keyring(_) | Error::NotAuthenticated(401)) => return,
                 Err(Error::VersionNoLongerAvailable | Error::NoSuchItem) => self.signal(),
                 Err(error) => {
                     self.log(&format!("Download {} · {error}", node.name));

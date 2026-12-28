@@ -5,6 +5,7 @@ pub mod dav;
 pub mod domain;
 pub mod error;
 pub mod index;
+pub mod ipc;
 mod listing;
 pub mod login;
 pub mod modification;

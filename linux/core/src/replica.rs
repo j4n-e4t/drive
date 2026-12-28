@@ -94,6 +94,9 @@ pub struct Job {
 pub enum Work { Delete(String, Tomb), Change(Job), /** Items wait for each other's names. */ Detour(Job) }
 pub enum Next { Run(Work), At(Instant), Idle }
 
+/// A change that is being sent. Others that touch the same names or folders wait for it.
+struct Running { ino: Option<u64>, remote: Option<String>, parent: String, name: String, /** On the server now. */ origin: Option<String> }
+
 enum Ready { Now, At(Instant), /** Waits for another node or an unknown one. */ Blocked(Option<u64>) }
 
 pub struct Replica {
@@ -106,6 +109,7 @@ pub struct Replica {
     orphans: HashMap<u64, Node>,
     opens: HashMap<u64, Opens>,
     pending: BTreeSet<u64>,
+    running: Vec<Running>,
     next_ino: u64,
     /// Items whose upload finished while a listing was on its way. The listing may be older.
     recent: HashSet<String>,
@@ -171,7 +175,7 @@ impl Replica {
         let next_ino = database.query_row("SELECT next_ino FROM counter", [], |row| row.get(0)).unwrap_or(ROOT + 1);
         let mut replica = Self {
             index, nodes: HashMap::new(), children: HashMap::new(), by_remote: HashMap::new(), tombs,
-            orphans: HashMap::new(), opens: HashMap::new(), pending: BTreeSet::new(), next_ino, recent: HashSet::new(),
+            orphans: HashMap::new(), opens: HashMap::new(), pending: BTreeSet::new(), running: Vec::new(), next_ino, recent: HashSet::new(),
             deferred: BTreeSet::new(), database, touched: HashSet::new(), touched_tombs: HashSet::new(), contents: contents.into(),
             settle: SETTLE,
         };
@@ -669,10 +673,13 @@ impl Replica {
             self.make_room(parent, entry.name());
         }
         let ino = self.next_ino();
+        let folder = entry.folder.then(|| entry.id.clone());
         self.attach(Node {
             remote: Some(entry.id.clone()), base: Some((entry.parent.clone(), entry.name().into())), etag: entry.etag.clone(),
             size: entry.size.unwrap_or(0), modified: entry.modified.unwrap_or(0), ..Node::new(ino, parent, entry.name(), entry.folder)
         });
+        // Known already if the folder was only away for a while.
+        if let Some(id) = folder { self.add_children(&id); }
     }
 
     fn adopt(&mut self, ino: u64, entry: Entry) {
@@ -749,6 +756,8 @@ impl Replica {
         if settled > now { return Ready::At(settled); }
         let Some(parent) = self.nodes.get(&node.parent) else { return Ready::Blocked(None) };
         let Some(target) = &parent.remote else { return Ready::Blocked(Some(parent.ino)) };
+        let origin = node.base.as_ref().map(|base| &base.0);
+        if self.clashes(node.remote.as_ref(), target, &node.name, origin) { return Ready::Blocked(None); }
         if node.remote.is_some() && !self.moved(node) { return Ready::Now; }
         // The name is free on the server only after its last owner has moved away or is deleted.
         let owner = self.index.children(target).find(|entry| entry.name() == node.name && Some(&entry.id) != node.remote.as_ref());
@@ -763,6 +772,22 @@ impl Replica {
             return Ready::Blocked(None);
         }
         Ready::Now
+    }
+
+    /// Whether a running change has to finish first.
+    fn clashes(&self, remote: Option<&String>, parent: &str, name: &str, origin: Option<&String>) -> bool {
+        let inside = |place: &str, folder: &str| {
+            let mut place = place;
+            loop {
+                if place == folder { return true; }
+                match self.index.items.get(place) { Some(entry) if place != Entry::ROOT => place = &entry.parent, _ => return false }
+            }
+        };
+        self.running.iter().any(|run| {
+            (run.remote.is_some() && run.remote.as_ref() == remote) || (run.parent == parent && run.name == name)
+                || run.remote.as_ref().is_some_and(|id| inside(parent, id) || origin.is_some_and(|origin| inside(origin, id)))
+                || remote.is_some_and(|id| inside(&run.parent, id) || run.origin.as_ref().is_some_and(|origin| inside(origin, id)))
+        })
     }
 
     fn leaving(&self, id: &str) -> Option<u64> {
@@ -781,7 +806,8 @@ impl Replica {
             if tomb.changed + self.settle > now { wait(tomb.changed + self.settle); continue; }
             // What was inside is moved out or deleted first.
             let used = self.index.children(id).any(|child| self.tombs.contains_key(&child.id) || self.by_remote.contains_key(&child.id));
-            if !used { return Next::Run(Work::Delete(id.clone(), tomb.clone())); }
+            let clash = self.index.items.get(id).is_some_and(|entry| self.clashes(Some(id), &entry.parent, entry.name(), None));
+            if !used && !clash { return Next::Run(Work::Delete(id.clone(), tomb.clone())); }
         }
         let mut blocked = HashMap::new();
         for ino in &self.pending {
@@ -821,14 +847,26 @@ impl Replica {
 
     pub fn begin(&mut self, work: &Work) {
         match work {
-            Work::Delete(id, _) => if let Some(tomb) = self.tombs.get_mut(id) { tomb.busy = true; },
-            Work::Change(job) | Work::Detour(job) => if let Some(node) = self.nodes.get_mut(&job.ino) { node.busy = true; },
+            Work::Delete(id, tomb) => {
+                if let Some(tomb) = self.tombs.get_mut(id) { tomb.busy = true; }
+                let Version { parent, name, .. } = tomb.version.clone();
+                self.running.push(Running { ino: None, remote: Some(id.clone()), parent, name, origin: None });
+            }
+            Work::Change(job) | Work::Detour(job) => {
+                let Some(node) = self.nodes.get_mut(&job.ino) else { return };
+                node.busy = true;
+                self.running.push(Running {
+                    ino: Some(job.ino), remote: job.remote.clone(), parent: job.parent.clone(), name: job.name.clone(),
+                    origin: node.base.clone().map(|base| base.0),
+                });
+            }
         }
     }
 
     /// The item is on the server now, as `entry`. `uploaded` if its contents are the ones of the job,
     /// `fetch` if the server contents replace them.
     pub fn finish(&mut self, job: &Job, entry: Entry, uploaded: bool, fetch: bool) {
+        self.running.retain(|run| run.ino != Some(job.ino));
         let (id, version) = (entry.id.clone(), entry.version());
         let modified = entry.modified;
         self.record(entry);
@@ -894,15 +932,17 @@ impl Replica {
 
     /// The item is gone from the server and nothing here is worth keeping.
     pub fn finish_gone(&mut self, job: &Job) {
+        self.running.retain(|run| run.ino != Some(job.ino));
         if let Some(node) = self.nodes.get_mut(&job.ino) {
             node.busy = false;
-            node.gone = true;
+            // Unless it stands for another item by now.
+            if node.remote == job.remote { self.vanish(job.ino); } else { self.note(job.ino); self.settle(job.ino); }
         }
-        self.vanish(job.ino);
         self.apply(false);
     }
 
     pub fn finish_error(&mut self, job: &Job, error: Error, retry: Option<Instant>) {
+        self.running.retain(|run| run.ino != Some(job.ino));
         let gone = self.nodes.get(&job.ino).and_then(|node| node.remote.as_ref()).is_some_and(|id| !self.index.items.contains_key(id));
         if let Some(node) = self.nodes.get_mut(&job.ino) {
             node.busy = false;
@@ -923,6 +963,7 @@ impl Replica {
     }
 
     pub fn finish_deletion(&mut self, id: &str, result: Result<()>, retry: Option<Instant>) {
+        self.running.retain(|run| run.ino.is_some() || run.remote.as_deref() != Some(id));
         if let Some(tomb) = self.tombs.get_mut(id) { tomb.busy = false; }
         match result {
             Ok(()) | Err(Error::NoSuchItem) => self.forget(id),

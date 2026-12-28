@@ -180,7 +180,4 @@ async fn keyring() -> Result<oo7::Keyring> {
     Ok(keyring)
 }
 
-fn keyring_error(error: oo7::Error) -> Error {
-    Error::Drive(format!(
-        "The keyring is not available ({error}). Drive stores its app passwords in GNOME Keyring, KWallet or another Secret Service."))
-}
+fn keyring_error(error: oo7::Error) -> Error { Error::Keyring(error.to_string()) }

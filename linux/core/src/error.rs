@@ -24,6 +24,8 @@ pub enum Error {
     RejectedDeletion { entry: Box<Entry>, reason: String },
     /// `offline` if every other request would fail as well.
     Network { offline: bool, message: String },
+    /// The passwords are not available, for example before the user logs in.
+    Keyring(String),
     /// The local photo index failed.
     Index(String),
     Io { code: i32, message: String },
@@ -70,6 +72,8 @@ impl std::fmt::Display for Error {
                 write!(f, "{} · {reason} Keeping the server copy.", entry.name())
             }
             Self::Network { message, .. } => f.write_str(message),
+            Self::Keyring(message) => write!(
+                f, "The keyring is not available ({message}). Drive stores its app passwords in GNOME Keyring, KWallet or another Secret Service."),
             Self::Index(message) => write!(f, "The local index failed: {message}"),
             Self::Io { message, .. } => f.write_str(message),
             Self::Interrupted => f.write_str("The file changed during the upload."),
