@@ -4,7 +4,7 @@
 use crate::content::Content;
 use crate::dav::{Entry, Time, now, valid_name};
 use crate::error::{Error, Result, fail};
-use crate::index::{Anchor, Index, Version};
+use crate::index::{Index, Version};
 use crate::modification::split_extension;
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 pub const ROOT: u64 = 1;
 /// Lets programs finish a series of changes, such as saving to a new file and renaming it.
 const SETTLE: Duration = Duration::from_millis(1000);
-/// Uploads a file that a program keeps open.
-const OPEN_SETTLE: Duration = Duration::from_secs(30);
+/// Uploads a file that a program keeps open after this many times as long.
+const OPEN: u32 = 30;
 
 /// Why a change was not uploaded.
 #[derive(Debug, Clone)]
@@ -91,7 +91,7 @@ pub struct Job {
     pub modified: Time,
 }
 
-pub enum Work { Delete(String, Tomb), Change(Job), /** Two items swap names. */ Detour(Job) }
+pub enum Work { Delete(String, Tomb), Change(Job), /** Items wait for each other's names. */ Detour(Job) }
 pub enum Next { Run(Work), At(Instant), Idle }
 
 enum Ready { Now, At(Instant), /** Waits for another node or an unknown one. */ Blocked(Option<u64>) }
@@ -107,7 +107,6 @@ pub struct Replica {
     opens: HashMap<u64, Opens>,
     pending: BTreeSet<u64>,
     next_ino: u64,
-    anchor: Anchor,
     /// Items whose upload finished while a listing was on its way. The listing may be older.
     recent: HashSet<String>,
     /// Folders with items that could not get their name yet.
@@ -116,6 +115,8 @@ pub struct Replica {
     touched: HashSet<u64>,
     touched_tombs: HashSet<String>,
     contents: PathBuf,
+    /// How long nothing may change before an upload.
+    pub settle: Duration,
 }
 
 const SCHEMA: &str = "
@@ -169,14 +170,17 @@ impl Replica {
         };
         let next_ino = database.query_row("SELECT next_ino FROM counter", [], |row| row.get(0)).unwrap_or(ROOT + 1);
         let mut replica = Self {
-            anchor: index.anchor(), index, nodes: HashMap::new(), children: HashMap::new(), by_remote: HashMap::new(), tombs,
+            index, nodes: HashMap::new(), children: HashMap::new(), by_remote: HashMap::new(), tombs,
             orphans: HashMap::new(), opens: HashMap::new(), pending: BTreeSet::new(), next_ino, recent: HashSet::new(),
             deferred: BTreeSet::new(), database, touched: HashSet::new(), touched_tombs: HashSet::new(), contents: contents.into(),
+            settle: SETTLE,
         };
         let mut known = HashSet::new();
         for (mut node, complete) in nodes {
             if complete || node.dirty {
                 match Content::open(contents, node.ino, node.remote.as_deref().unwrap_or(""), &node.etag) {
+                    // Cut off by a crash. The server still has this version.
+                    Ok(content) if !node.dirty && content.len() != node.size => {}
                     Ok(content) => { known.insert(node.ino); node.content = Some(content); }
                     // Never upload an empty file in place of lost contents.
                     Err(error) => {
@@ -270,7 +274,7 @@ impl Replica {
 
     /// Whether the children are known.
     pub fn is_listed(&self, node: &Node) -> bool {
-        node.gone || node.remote.as_ref().is_none_or(|id| self.index.listings.contains_key(id))
+        node.remote.as_ref().is_none_or(|id| self.index.listings.contains_key(id))
     }
 
     pub fn child(&self, parent: u64, name: &str) -> Option<&Node> {
@@ -365,15 +369,8 @@ impl Replica {
 
     /// Removes a node that no longer exists on the server.
     fn drop_node(&mut self, ino: u64) {
-        let Some(node) = self.unhook(ino) else { return };
+        if self.unhook(ino).is_none() { return; }
         for child in self.children.remove(&ino).into_iter().flat_map(BTreeMap::into_values).collect::<Vec<_>>() { self.drop_node(child); }
-        self.drop_empty(node.parent);
-    }
-
-    /// A folder that was only kept for its changed contents.
-    fn drop_empty(&mut self, ino: u64) {
-        let empty = self.children(ino).next().is_none();
-        if ino != ROOT && empty && self.nodes.get(&ino).is_some_and(|node| node.gone) { self.drop_node(ino); }
     }
 
     fn free_name(&self, parent: u64, name: &str) -> String {
@@ -451,12 +448,6 @@ impl Replica {
     }
 
     pub fn delete(&mut self, parent: u64, name: &str, folder: bool) -> Result<()> {
-        self.clear(parent, name, folder)?;
-        self.drop_empty(parent);
-        Ok(())
-    }
-
-    fn clear(&mut self, parent: u64, name: &str, folder: bool) -> Result<()> {
         self.folder(parent)?;
         let node = self.child(parent, name).ok_or(errno(libc::ENOENT))?;
         match (node.folder, folder) {
@@ -487,7 +478,7 @@ impl Replica {
                 self.unhook(old.ino);
                 self.take_over(ino, &old);
             } else {
-                self.clear(new_parent, new_name, folder)?;
+                self.delete(new_parent, new_name, folder)?;
             }
         }
         self.detach_name(ino);
@@ -498,7 +489,6 @@ impl Replica {
         self.touch_node(ino);
         self.modify_folder(parent);
         self.modify_folder(new_parent);
-        if parent != new_parent { self.drop_empty(parent); }
         Ok(())
     }
 
@@ -562,11 +552,19 @@ impl Replica {
 
     /// Takes over a listing, except for items that this computer changed after it was requested.
     pub fn merge(&mut self, mut listing: Vec<Entry>) {
-        let folder = listing[0].id.clone();
-        if self.recent.contains(&folder) { return; }
-        listing.retain(|entry| !self.recent.contains(&entry.id));
-        listing.extend(self.index.children(&folder).filter(|entry| self.recent.contains(&entry.id)).cloned());
+        let id = listing[0].id.clone();
+        if !listing.iter().any(|entry| self.recent.contains(&entry.id)) { return self.index.merge(listing); }
+        if self.recent.contains(&id) {
+            let Some(folder) = self.index.items.get(&id).cloned() else { return };
+            let depth = listing[0].path.len();
+            for entry in &mut listing[1..] { entry.path = [folder.path.as_slice(), &entry.path[depth..]].concat(); }
+            listing[0] = folder;
+        }
+        listing.retain(|entry| entry.id == id || !self.recent.contains(&entry.id));
+        listing.extend(self.index.children(&id).filter(|entry| self.recent.contains(&entry.id)).cloned());
         self.index.merge(listing);
+        // Not the whole truth, so the next refresh looks again.
+        self.index.listings.insert(id, String::new());
     }
 
     /// Records the result of an own change.
@@ -581,18 +579,17 @@ impl Replica {
         if self.tombs.remove(id).is_some() { self.touched_tombs.insert(id.into()); }
     }
 
-    /// Brings the nodes up to date with the index.
-    pub fn apply(&mut self) {
-        let Ok((updates, removed)) = self.index.changes(&self.anchor) else { return self.reconcile() };
-        self.anchor = self.index.anchor();
-        self.index.forget_changes();
+    /// Brings the nodes up to date with the index. `complete` if all folders were just listed. Before that,
+    /// a missing item may only have moved.
+    pub fn apply(&mut self, complete: bool) {
+        let removed = if complete { self.index.take_removed() } else { Vec::new() };
+        let updates = self.index.take_updates();
         self.apply_changes(updates, removed);
+        for folder in std::mem::take(&mut self.deferred) { self.add_children(&folder); }
     }
 
     /// The same after a restart, when it is not known what changed.
     fn reconcile(&mut self) {
-        self.anchor = self.index.anchor();
-        self.index.forget_changes();
         let updates = self.index.items.values().filter(|entry| entry.id != Entry::ROOT).cloned().collect();
         let removed = self.by_remote.keys().chain(self.tombs.keys())
             .filter(|id| *id != Entry::ROOT && !self.index.items.contains_key(*id)).cloned().collect();
@@ -660,10 +657,14 @@ impl Replica {
         if self.tombs.contains_key(&entry.id) || self.by_remote.contains_key(&entry.id) { return; }
         let Some(parent) = self.by_remote.get(&entry.parent).copied() else { return };
         if let Some(occupant) = self.child(parent, entry.name()) {
-            if occupant.busy && occupant.remote.is_none() {
-                // Probably the item that is being created right now.
-                self.deferred.insert(entry.parent);
-                return;
+            if occupant.folder == entry.folder {
+                if occupant.remote.is_none() {
+                    // Creating it shows whether both are the same, such as after a lost confirmation.
+                    self.deferred.insert(entry.parent);
+                    return;
+                }
+                // A changed file whose original was deleted. Now it is a change of the file that replaced it.
+                if occupant.gone && !occupant.folder { return self.adopt(occupant.ino, entry); }
             }
             self.make_room(parent, entry.name());
         }
@@ -674,6 +675,16 @@ impl Replica {
         });
     }
 
+    fn adopt(&mut self, ino: u64, entry: Entry) {
+        let node = self.nodes.get_mut(&ino).expect("the caller has it");
+        let old = node.remote.replace(entry.id.clone());
+        node.base = Some((entry.parent, entry.path.last().cloned().unwrap_or_default()));
+        node.gone = false;
+        if let Some(old) = old { self.by_remote.remove(&old); }
+        self.by_remote.insert(entry.id, ino);
+        self.note(ino);
+    }
+
     /// Adds nodes for all known children, also for those that did not change.
     pub fn add_children(&mut self, id: &str) {
         for entry in self.index.children(id).cloned().collect::<Vec<_>>() { self.add(entry); }
@@ -682,10 +693,28 @@ impl Replica {
     /// The item was deleted on the server. Local changes survive that.
     fn vanish(&mut self, ino: u64) {
         let Some(node) = self.nodes.get(&ino) else { return };
-        let keep = node.busy || node.dirty || self.writers(ino) || self.children(ino).next().is_some();
-        if !keep { return self.drop_node(ino); }
+        let filled = self.children(ino).next().is_some();
+        if !(node.busy || node.dirty || filled || self.writers(ino)) { return self.drop_node(ino); }
+        // A folder with changes inside is created again.
+        if node.folder && !node.busy { return self.part(ino); }
         self.nodes.get_mut(&ino).expect("just looked up").gone = true;
         self.note(ino);
+    }
+
+    /// Makes this a new local item.
+    fn part(&mut self, ino: u64) {
+        let Some(node) = self.nodes.get_mut(&ino) else { return };
+        let old = node.remote.take();
+        node.base = None;
+        node.gone = false;
+        if let Some(old) = old { self.by_remote.remove(&old); }
+        self.touch_node(ino);
+        self.note_children(ino);
+    }
+
+    /// Their place on the server depends on the folder.
+    fn note_children(&mut self, ino: u64) {
+        for child in self.children(ino).map(|node| node.ino).collect::<Vec<_>>() { self.note(child); }
     }
 
     /// Lets go of an outdated copy, unless somebody is changing it.
@@ -716,7 +745,7 @@ impl Replica {
     fn readiness(&self, ino: u64, now: Instant) -> Ready {
         let node = &self.nodes[&ino];
         if node.busy || node.fault.as_ref().is_some_and(|fault| fault.waits(now)) { return Ready::Blocked(None); }
-        let settled = node.changed + if node.dirty && self.writers(ino) { OPEN_SETTLE } else { SETTLE };
+        let settled = node.changed + self.settle * if node.dirty && self.writers(ino) { OPEN } else { 1 };
         if settled > now { return Ready::At(settled); }
         let Some(parent) = self.nodes.get(&node.parent) else { return Ready::Blocked(None) };
         let Some(target) = &parent.remote else { return Ready::Blocked(Some(parent.ino)) };
@@ -724,7 +753,8 @@ impl Replica {
         // The name is free on the server only after its last owner has moved away or is deleted.
         let owner = self.index.children(target).find(|entry| entry.name() == node.name && Some(&entry.id) != node.remote.as_ref());
         if let Some(owner) = owner {
-            if self.tombs.contains_key(&owner.id) { return Ready::Blocked(None); }
+            // A deleted folder goes when everything that was moved out of it has left, which may be this very item.
+            if self.tombs.contains_key(&owner.id) { return Ready::Blocked(self.leaving(&owner.id)); }
             if let Some(other) = self.by_remote(&owner.id) && self.moved(other) { return Ready::Blocked(Some(other.ino)); }
         }
         // A folder cannot move into one that is still inside it on the server.
@@ -733,6 +763,10 @@ impl Replica {
             return Ready::Blocked(None);
         }
         Ready::Now
+    }
+
+    fn leaving(&self, id: &str) -> Option<u64> {
+        self.index.children(id).find_map(|child| self.by_remote.get(&child.id).copied().or_else(|| self.leaving(&child.id)))
     }
 
     pub fn next(&self, now: Instant) -> Next {
@@ -744,7 +778,7 @@ impl Replica {
                 if let Some(retry) = fault.retry { wait(retry); }
                 continue;
             }
-            if tomb.changed + SETTLE > now { wait(tomb.changed + SETTLE); continue; }
+            if tomb.changed + self.settle > now { wait(tomb.changed + self.settle); continue; }
             // What was inside is moved out or deleted first.
             let used = self.index.children(id).any(|child| self.tombs.contains_key(&child.id) || self.by_remote.contains_key(&child.id));
             if !used { return Next::Run(Work::Delete(id.clone(), tomb.clone())); }
@@ -816,13 +850,24 @@ impl Replica {
                 self.tombs.insert(id.clone(), tomb);
                 self.touched_tombs.insert(id);
             }
-            return self.finish_deferred();
+            return self.apply(false);
         };
         if let Some(old) = &job.remote && *old != id { self.by_remote.remove(old); }
+        if let Some(other) = self.by_remote.get(&id).copied() && other != ino {
+            // A folder with this name was already there. Everything belongs into one.
+            for child in self.children(other).map(|node| node.ino).collect::<Vec<_>>() {
+                let name = self.nodes[&child].name.clone();
+                self.make_room(ino, &name);
+                self.detach_name(child);
+                self.nodes.get_mut(&child).expect("just listed").parent = ino;
+                self.children.entry(ino).or_default().insert(name, child);
+            }
+            if self.nodes.get(&other).is_some_and(|node| node.dirty) { self.part(other); } else { self.drop_node(other); }
+        }
         self.by_remote.insert(id.clone(), ino);
         let node = self.nodes.get_mut(&ino).expect("just looked up");
         let unchanged = node.content.as_ref().is_none_or(|content| content.generation() == job.generation);
-        node.remote = Some(id);
+        node.remote = Some(id.clone());
         node.base = Some((version.parent, version.name));
         node.gone = false;
         node.fault = None;
@@ -832,8 +877,9 @@ impl Replica {
             node.modified = modified.unwrap_or(node.modified);
         }
         self.note(ino);
+        if job.remote.as_deref() != Some(&*id) { self.note_children(ino); }
         self.settle(ino);
-        self.finish_deferred();
+        self.apply(false);
     }
 
     /// The first half of a change is on the server: the item moved, but is not uploaded yet.
@@ -846,11 +892,6 @@ impl Replica {
         self.record(entry);
     }
 
-    fn finish_deferred(&mut self) {
-        self.apply();
-        for folder in std::mem::take(&mut self.deferred) { self.add_children(&folder); }
-    }
-
     /// The item is gone from the server and nothing here is worth keeping.
     pub fn finish_gone(&mut self, job: &Job) {
         if let Some(node) = self.nodes.get_mut(&job.ino) {
@@ -858,14 +899,13 @@ impl Replica {
             node.gone = true;
         }
         self.vanish(job.ino);
-        self.finish_deferred();
+        self.apply(false);
     }
 
     pub fn finish_error(&mut self, job: &Job, error: Error, retry: Option<Instant>) {
-        let gone = job.remote.as_ref().is_some_and(|id| !self.index.items.contains_key(id));
+        let gone = self.nodes.get(&job.ino).and_then(|node| node.remote.as_ref()).is_some_and(|id| !self.index.items.contains_key(id));
         if let Some(node) = self.nodes.get_mut(&job.ino) {
             node.busy = false;
-            node.gone |= gone;
             match &error {
                 Error::Interrupted => node.changed = Instant::now(),
                 Error::Collision(existing) => {
@@ -877,8 +917,9 @@ impl Replica {
                 _ => node.fault = Some(Fault { error, retry }),
             }
             self.note(job.ino);
+            if gone { self.vanish(job.ino); }
         }
-        self.finish_deferred();
+        self.apply(false);
     }
 
     pub fn finish_deletion(&mut self, id: &str, result: Result<()>, retry: Option<Instant>) {
@@ -892,7 +933,7 @@ impl Replica {
             Err(Error::DirectoryNotEmpty) => self.restore(id),
             Err(error) => if let Some(tomb) = self.tombs.get_mut(id) { tomb.fault = Some(Fault { error, retry }); },
         }
-        self.finish_deferred();
+        self.apply(false);
     }
 
     /// Brings back an item that must not be deleted, and the folders around it.

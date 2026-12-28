@@ -17,18 +17,14 @@ impl Entry {
     pub fn matches_metadata(&self, base: &Version) -> bool { base.parent == self.parent && base.name == self.name() }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Anchor { generation: uuid::Uuid, revision: u64 }
-
 /// What is known about the server. `listings` has the version of every folder whose children are known.
 pub struct Index {
     pub items: HashMap<String, Entry>,
     pub listings: HashMap<String, String>,
     children: HashMap<String, HashSet<String>>,
-    revision: u64,
-    changed: HashMap<String, u64>,
-    removed: HashMap<String, u64>,
-    generation: uuid::Uuid,
+    changed: HashSet<String>,
+    /// Not in its old folder any more, with the listing if there was one. It may turn up in another folder.
+    removed: HashMap<String, (Entry, Option<String>)>,
     /// Rows that differ from the database.
     pub touched: HashSet<String>,
 }
@@ -40,8 +36,8 @@ impl Default for Index {
 impl Index {
     pub fn restore(items: impl IntoIterator<Item = Entry>, listings: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut index = Self {
-            items: HashMap::new(), listings: listings.into_iter().collect(), children: HashMap::new(), revision: 0,
-            changed: HashMap::new(), removed: HashMap::new(), generation: uuid::Uuid::new_v4(), touched: HashSet::new(),
+            items: HashMap::new(), listings: listings.into_iter().collect(), children: HashMap::new(),
+            changed: HashSet::new(), removed: HashMap::new(), touched: HashSet::new(),
         };
         for entry in items { index.insert(entry); }
         index
@@ -55,8 +51,6 @@ impl Index {
         }
         self.items.insert(entry.id.clone(), entry);
     }
-
-    pub fn anchor(&self) -> Anchor { Anchor { generation: self.generation, revision: self.revision } }
 
     pub fn lookup(&self, id: &str) -> Result<&Entry> { self.items.get(id).ok_or(Error::NoSuchItem) }
 
@@ -75,13 +69,12 @@ impl Index {
     }
 
     fn change(&mut self, id: &str) {
-        self.revision += 1;
-        self.changed.insert(id.into(), self.revision);
-        self.removed.remove(id);
+        self.changed.insert(id.into());
         self.touched.insert(id.into());
     }
 
     pub fn put(&mut self, mut entry: Entry) {
+        if self.removed.contains_key(&entry.id) { self.bring_back(&entry.id); }
         if let Some(old) = self.items.get(&entry.id) {
             entry.pinned = old.pinned;
             if *old == entry { return; }
@@ -99,6 +92,18 @@ impl Index {
         self.change(&id);
     }
 
+    /// It only moved, so everything inside is still known.
+    fn bring_back(&mut self, id: &str) {
+        let mut next = vec![id.to_string()];
+        while let Some(id) = next.pop() {
+            let Some((entry, listing)) = self.removed.remove(&id) else { continue };
+            next.extend(self.removed.values().filter(|(child, _)| child.parent == id).map(|(child, _)| child.id.clone()));
+            if let Some(listing) = listing { self.listings.insert(id.clone(), listing); }
+            self.insert(entry);
+            self.change(&id);
+        }
+    }
+
     pub fn pin(&mut self, id: &str, enabled: bool) -> Result<()> {
         self.items.get_mut(id).ok_or(Error::NoSuchItem)?.pinned = enabled;
         self.change(id);
@@ -111,11 +116,10 @@ impl Index {
             let Some(entry) = self.items.remove(&id) else { continue };
             if let Some(siblings) = self.children.get_mut(&entry.parent) { siblings.remove(&id); }
             self.children.remove(&id);
-            self.listings.remove(&id);
+            let listing = self.listings.remove(&id);
             self.changed.remove(&id);
-            self.revision += 1;
-            self.removed.insert(id.clone(), self.revision);
-            self.touched.insert(id);
+            self.touched.insert(id.clone());
+            self.removed.insert(id, (entry, listing));
         }
     }
 
@@ -125,7 +129,6 @@ impl Index {
         if self.listings.get(&folder.id) != Some(&folder.etag) {
             self.listings.insert(folder.id.clone(), folder.etag.clone());
             self.touched.insert(folder.id.clone());
-            self.revision += 1;
         }
         let current: HashSet<&str> = listing.iter().map(|entry| entry.id.as_str()).collect();
         let gone: Vec<String> = self.children.get(&folder.id).into_iter().flatten()
@@ -134,19 +137,12 @@ impl Index {
         for entry in listing { self.put(entry); }
     }
 
-    /// Everything that changed since the anchor: updated items and the IDs of removed ones.
-    pub fn changes(&self, anchor: &Anchor) -> Result<(Vec<Entry>, Vec<String>)> {
-        if anchor.generation != self.generation || anchor.revision > self.revision { return Err(Error::SyncAnchorExpired); }
-        let updates = self.changed.iter().filter(|(id, revision)| **revision > anchor.revision && *id != Entry::ROOT)
-            .filter_map(|(id, _)| self.items.get(id).cloned()).collect();
-        let removed = self.removed.iter().filter(|(_, revision)| **revision > anchor.revision)
-            .map(|(id, _)| id.clone()).collect();
-        Ok((updates, removed))
+    /// Updated items since the last call.
+    pub fn take_updates(&mut self) -> Vec<Entry> {
+        std::mem::take(&mut self.changed).iter().filter(|id| *id != Entry::ROOT).filter_map(|id| self.items.get(id).cloned()).collect()
     }
 
-    /// Change history is only needed until the replica has taken it over.
-    pub fn forget_changes(&mut self) {
-        self.changed.clear();
-        self.removed.clear();
-    }
+    /// Removed items since the last call. Only final after all folders were listed.
+    pub fn take_removed(&mut self) -> Vec<String> { std::mem::take(&mut self.removed).into_keys().collect() }
+    pub fn has_removed(&self) -> bool { !self.removed.is_empty() }
 }

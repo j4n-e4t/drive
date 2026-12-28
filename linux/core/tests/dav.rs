@@ -59,23 +59,25 @@ async fn listings_and_index() {
 
     let mut index = Index::default();
     index.merge(entries.clone());
-    let anchor = index.anchor();
+    index.take_updates();
     index.pin("2", true).unwrap();
     let file = Entry { parent: "2".into(), path: vec!["A B".into(), "file".into()], ..entry("3", "", false) };
     index.merge(vec![entries[1].clone(), file.clone()]);
-    let changes = index.changes(&anchor).unwrap();
-    assert!(changes.0.len() == 2 && changes.1.is_empty());
+    assert!(index.take_updates().len() == 2 && !index.has_removed());
     let parent = index.lookup("2").unwrap();
     assert!(parent.pinned && parent.matches(&entries[1].version()));
-    let middle = index.anchor();
     index.put(Entry { path: path("moved"), ..entries[1].clone() });
     assert_eq!(index.items["3"].path, ["moved", "file"]);
     assert!(!file.matches(&Entry { etag: "\"v2\"".into(), ..file.clone() }.version()));
     index.merge(vec![entries[0].clone()]);
-    let mut deleted = index.changes(&middle).unwrap().1;
+    assert!(index.has_removed() && !index.items.contains_key("3"));
+    // It turns up in another folder, with everything inside.
+    index.put(Entry { path: vec!["other".into(), "place".into()], parent: "9".into(), ..entries[1].clone() });
+    assert!(index.items["2"].pinned && index.items["3"].path == ["other", "place", "file"] && index.listings.contains_key("2"));
+    index.remove("2");
+    let mut deleted = index.take_removed();
     deleted.sort();
     assert_eq!(deleted, ["2", "3"]);
-    assert!(Index::default().changes(&anchor).is_err());
 }
 
 #[tokio::test]

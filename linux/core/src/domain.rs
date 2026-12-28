@@ -37,6 +37,7 @@ pub struct Domain {
     status: Mutex<Status>,
     secrets: tokio::sync::Mutex<Option<Credentials>>,
     listing: tokio::sync::Mutex<()>,
+    refreshing: tokio::sync::Mutex<()>,
     downloads: Semaphore,
     uploads: Notify,
     polls: Notify,
@@ -72,7 +73,7 @@ impl LocalFile {
     }
 }
 
-const FOLDER_GONE: &str = "The folder of this file no longer exists on Nextcloud. Move the file to another folder.";
+const FOLDER_GONE: &str = "Nextcloud does not accept this item in its folder. Move it to another folder.";
 
 impl Domain {
     pub fn open(account: Account) -> Result<Arc<Self>> { Self::with_client(account, transport()) }
@@ -82,7 +83,7 @@ impl Domain {
         let events = std::fs::read_to_string(account.file("activity")?).unwrap_or_default().lines().map(String::from).collect();
         Ok(Arc::new(Self {
             account, client, replica: Mutex::new(replica), status: Mutex::new(Status { events, ..Status::default() }),
-            secrets: tokio::sync::Mutex::new(None), listing: tokio::sync::Mutex::new(()), downloads: Semaphore::new(8),
+            secrets: tokio::sync::Mutex::new(None), listing: tokio::sync::Mutex::new(()), refreshing: tokio::sync::Mutex::new(()), downloads: Semaphore::new(8),
             uploads: Notify::new(), polls: Notify::new(), pins: Notify::new(), stop: CancellationToken::new(), tasks: Mutex::default(),
         }))
     }
@@ -166,47 +167,55 @@ impl Domain {
         Ok(())
     }
 
-    fn apply(&self) -> Result<()> {
-        let mut replica = self.replica();
-        replica.apply();
-        replica.commit()
-    }
+    pub async fn refresh_folder(&self, id: &str) -> Result<()> { self.fetch_folder(id, None).await }
 
-    pub async fn refresh_folder(&self, id: &str) -> Result<()> {
-        let _guard = self.listing.lock().await;
-        self.fetch_listing(id).await?;
-        let mut replica = self.replica();
-        replica.apply();
-        replica.add_children(id);
-        replica.commit()
+    /// Lists one folder now, `unless` this node was listed by somebody else in the meantime.
+    async fn fetch_folder(&self, id: &str, unless: Option<u64>) -> Result<()> {
+        let missing = {
+            let _guard = self.listing.lock().await;
+            if let Some(ino) = unless {
+                let replica = self.replica();
+                if replica.is_listed(replica.folder(ino)?) { return Ok(()); }
+            }
+            self.fetch_listing(id).await?;
+            let mut replica = self.replica();
+            replica.apply(false);
+            replica.add_children(id);
+            replica.commit()?;
+            replica.index.has_removed()
+        };
+        // Moved or deleted: only the other folders tell.
+        if missing { self.refresh().await } else { Ok(()) }
     }
 
     /// Looks for changes in all folders whose children are known.
     pub async fn refresh(&self) -> Result<()> {
-        let mut folders: Vec<(usize, String)> = {
-            let replica = self.replica();
-            replica.index.listings.keys().filter(|id| *id != Entry::ROOT)
-                .filter_map(|id| replica.index.items.get(id)).map(|entry| (entry.path.len(), entry.id.clone())).collect()
-        };
-        folders.sort();
-        folders.insert(0, (0, Entry::ROOT.into()));
+        let _guard = self.refreshing.lock().await;
+        let mut seen = HashSet::new();
+        let mut next = Some(Entry::ROOT.to_string());
         let mut result = Ok(());
-        for (_, id) in folders {
-            let _guard = self.listing.lock().await;
-            let outdated = {
-                let replica = self.replica();
-                id == Entry::ROOT || replica.index.items.get(&id).is_some_and(|entry| replica.index.listings.get(&id) != Some(&entry.etag))
-            };
-            if !outdated { continue; }
-            match self.fetch_listing(&id).await {
-                // Deleted since its parent was listed. The next refresh notices that.
-                Err(Error::NoSuchItem) if id != Entry::ROOT => {}
-                Err(error) => { result = Err(error); break; }
-                Ok(()) => {}
+        while let Some(id) = next {
+            {
+                let _guard = self.listing.lock().await;
+                match self.fetch_listing(&id).await {
+                    // Deleted since its parent was listed. The next refresh notices that.
+                    Err(Error::NoSuchItem) if id != Entry::ROOT => {}
+                    Err(error) => { result = Err(error); break; }
+                    Ok(()) => {}
+                }
             }
+            seen.insert(id);
+            let replica = self.replica();
+            // Folders near the root first, because an item may have moved into a folder that moved itself.
+            next = replica.index.listings.iter().filter(|(id, _)| !seen.contains(*id))
+                .filter_map(|(id, etag)| replica.index.items.get(id).filter(|entry| entry.etag != *etag))
+                .min_by_key(|entry| entry.path.len()).map(|entry| entry.id.clone());
         }
+        let mut replica = self.replica();
         // All at once, so an item that moved between two folders is no deletion.
-        self.apply()?;
+        replica.apply(result.is_ok());
+        replica.commit()?;
+        drop(replica);
         if result.is_ok() {
             self.status().refreshed = Some(Instant::now());
             self.pins.notify_one();
@@ -216,22 +225,20 @@ impl Domain {
 
     /// Makes the children of a folder known.
     pub async fn ensure_listed(&self, ino: u64) -> Result<()> {
-        let id = {
-            let replica = self.replica();
-            let node = replica.folder(ino)?;
-            if replica.is_listed(node) { return Ok(()); }
-            node.remote.clone().expect("a new folder is listed")
-        };
-        let _guard = self.listing.lock().await;
-        {
-            let replica = self.replica();
-            if replica.is_listed(replica.folder(ino)?) { return Ok(()); }
+        for attempt in 0..2 {
+            let id = {
+                let replica = self.replica();
+                let node = replica.folder(ino)?;
+                if replica.is_listed(node) { return Ok(()); }
+                node.remote.clone().expect("a new folder is listed")
+            };
+            match self.fetch_folder(&id, Some(ino)).await {
+                // Moved or deleted on the server.
+                Err(Error::NoSuchItem) if attempt == 0 => self.refresh().await?,
+                result => return result,
+            }
         }
-        self.fetch_listing(&id).await?;
-        let mut replica = self.replica();
-        replica.apply();
-        replica.add_children(&id);
-        replica.commit()
+        Ok(())
     }
 
     /// A program looks at a folder. Remote changes show up soon after.
@@ -386,9 +393,12 @@ impl Domain {
 
     fn truncate_content(&self, ino: u64, content: &Content, size: u64) -> Result<()> {
         let mut replica = self.replica();
+        // A copy with missing parts must not count as changed before it is empty: a crash would upload the gaps.
+        let partial = !content.is_complete();
+        if partial { content.truncate(size)?; }
         // Remembered as changed before anything changes, and in one step with it for a running upload.
         if replica.edited(ino) { replica.commit()?; }
-        content.truncate(size)
+        if partial { Ok(()) } else { content.truncate(size) }
     }
 
     pub async fn truncate(self: &Arc<Self>, ino: u64, size: u64) -> Result<()> {
@@ -471,12 +481,22 @@ impl Domain {
                 self.replica().finish_deletion(&id, result, retry);
                 error
             }
-            Work::Change(job) => self.finish(&job, self.change(&job).await),
+            Work::Change(job) => {
+                let error = self.finish(&job, self.change(&job).await);
+                if job.folder && job.remote.is_none() && error.is_none() {
+                    // From now on, changes in there are noticed. It may also have existed before.
+                    let id = self.replica().node(job.ino).ok().and_then(|node| node.remote.clone());
+                    if let Some(id) = id { let _ = self.refresh_folder(&id).await; }
+                }
+                error
+            }
             Work::Detour(job) => self.finish(&job, self.detour(&job).await),
         };
         if let Err(error) = self.replica().commit() { eprintln!("The sync state was not saved: {error}"); }
         match error {
             None => { self.note_success(); self.log(&format!("Finished · {label}")); }
+            // It starts again in a moment.
+            Some(Error::Interrupted) => {}
             Some(error) => self.log(&format!("{label} · {error}")),
         }
     }
@@ -511,36 +531,39 @@ impl Domain {
         Ok(None)
     }
 
-    fn parent(&self, id: &str) -> Result<Entry> {
-        self.entry(id).map_err(|_| Error::Drive(FOLDER_GONE.into()))
+    async fn change(&self, job: &Job) -> Result<Outcome> {
+        let result = self.try_change(job).await;
+        // The answer to a change inside a folder that does not exist.
+        if !matches!(result, Err(Error::NoSuchItem | Error::Conflict(DavConflict::Conflict))) { return result; }
+        self.refresh().await?;
+        let replica = self.replica();
+        let parent = replica.node(job.ino).and_then(|node| replica.node(node.parent)).ok().and_then(|parent| parent.remote.as_ref());
+        // The folder is created again first, or the item goes to the folder that replaced it.
+        if parent != Some(&job.parent) { Err(Error::Interrupted) } else { fail(FOLDER_GONE) }
     }
 
-    async fn change(&self, job: &Job) -> Result<Outcome> {
+    async fn try_change(&self, job: &Job) -> Result<Outcome> {
         let dav = self.dav().await?;
         let upload = || job.content.as_ref().map(|content| content.upload(job.generation));
         let Some(id) = &job.remote else {
-            let parent = self.parent(&job.parent)?;
+            let parent = self.entry(&job.parent)?;
             let path = [parent.path.as_slice(), std::slice::from_ref(&job.name)].concat();
             let entry = match dav.create(&path, &parent.id, upload()).await {
                 // An earlier upload arrived, but its confirmation did not.
                 Err(Error::Collision(existing)) if self.has_same_contents(&dav, &existing, job).await => *existing,
-                Err(Error::NoSuchItem) => return fail(FOLDER_GONE),
                 entry => entry?,
             };
             return Ok(Outcome::Saved { entry, uploaded: !job.folder, fetch: false });
         };
         if job.dirty { return self.save_edit(id, job, &dav).await; }
         let Some(entry) = self.current(id, &dav).await? else { return Ok(Outcome::Gone) };
-        let entry = match self.rename(entry, job, &dav).await {
-            Err(Error::NoSuchItem) => return fail(FOLDER_GONE),
-            entry => entry?,
-        };
+        let entry = self.rename(entry, job, &dav).await?;
         Ok(Outcome::Saved { entry, uploaded: false, fetch: false })
     }
 
     /// Applies only what changed here, so a rename here and a move elsewhere both survive.
     async fn rename(&self, entry: Entry, job: &Job, dav: &Dav) -> Result<Entry> {
-        let parent = self.parent(if job.reparented { &job.parent } else { &entry.parent })?;
+        let parent = self.entry(if job.reparented { &job.parent } else { &entry.parent })?;
         let name = if job.renamed { job.name.clone() } else { entry.name().into() };
         let path = [parent.path.as_slice(), &[name]].concat();
         if path == entry.path { return Ok(entry); }
@@ -562,14 +585,11 @@ impl Domain {
             Some(server) => server,
             None => {
                 // Deleted on Nextcloud, or replaced by a new file with the same name.
-                let parent = self.parent(&job.parent)?;
+                let parent = self.entry(&job.parent)?;
                 let path = [parent.path.as_slice(), std::slice::from_ref(&job.name)].concat();
                 match dav.find(&path, &parent.id).await? {
                     None => {
-                        let entry = match dav.upload(upload(), &path, &parent.id, None).await {
-                            Err(Error::NoSuchItem | Error::Conflict(DavConflict::Conflict)) => return fail(FOLDER_GONE),
-                            entry => entry?,
-                        };
+                        let entry = dav.upload(upload(), &path, &parent.id, None).await?;
                         self.forget(id);
                         return Ok(Outcome::Saved { entry, uploaded: true, fetch: false });
                     }
@@ -605,7 +625,6 @@ impl Domain {
                 })?;
                 Err(Error::EditConflict(server))
             }
-            Err(Error::NoSuchItem) => fail(FOLDER_GONE),
             Err(error) => Err(error),
         }
     }
@@ -636,9 +655,9 @@ impl Domain {
         let dav = self.dav().await?;
         let id = job.remote.as_deref().ok_or(Error::NoSuchItem)?;
         let Some(entry) = self.current(id, &dav).await? else { return Ok(Outcome::Gone) };
-        let mut path = entry.path.clone();
-        *path.last_mut().ok_or(Error::NoSuchItem)? = format!(".{}.{}", entry.name(), uuid::Uuid::new_v4().simple());
-        let entry = dav.move_item(&entry, &path, &entry.parent).await?;
+        let parent = self.entry(&job.parent)?;
+        let path = [parent.path.as_slice(), &[format!(".{}.{}", entry.name(), uuid::Uuid::new_v4().simple())]].concat();
+        let entry = dav.move_item(&entry, &path, &parent.id).await?;
         Ok(Outcome::Saved { entry, uploaded: false, fetch: false })
     }
 
@@ -648,7 +667,7 @@ impl Domain {
         let mut replica = self.replica();
         let Some(id) = replica.node(ino)?.remote.clone() else { return fail("This item is not uploaded yet. Try again in a moment.") };
         replica.index.pin(&id, enabled)?;
-        replica.apply();
+        replica.apply(false);
         replica.commit()?;
         self.pins.notify_one();
         Ok(())
