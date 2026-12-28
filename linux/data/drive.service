@@ -1,0 +1,10 @@
+[Unit]
+Description=Nextcloud files in the file system
+
+[Service]
+ExecStart=@BIN@/drivectl provider
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

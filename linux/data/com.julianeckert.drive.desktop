@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Drive
+GenericName=Nextcloud Drive
+Comment=Nextcloud files in your file manager
+Exec=@BIN@/drive
+Icon=com.julianeckert.drive
+Categories=Network;FileTransfer;
+Keywords=Nextcloud;Cloud;Sync;Photos;Backup;
+StartupNotify=true

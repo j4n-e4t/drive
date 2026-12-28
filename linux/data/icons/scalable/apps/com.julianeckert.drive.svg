@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The layers of App/AppIcon.icon -->
+  <defs>
+    <linearGradient id="background" x2="0" y2="1"><stop stop-color="#2c78da"/><stop offset="1" stop-color="#0047ad"/></linearGradient>
+    <linearGradient id="enclosure" x2="0" y2="1"><stop stop-color="#5cc9ff"/><stop offset="1" stop-color="#00a3f5"/></linearGradient>
+    <linearGradient id="faceplate" x2="0" y2="1"><stop stop-color="#f4f9ff"/><stop offset="1" stop-color="#d9ebff"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#background)"/>
+  <g transform="translate(100 100) scale(.8047)">
+    <path fill="#001c4a" fill-opacity=".25" transform="translate(0 16)" d="M183 618 248 306Q260 249 322 249H702Q764 249 776 306L841 618Q845 637 845 662V692Q845 777 760 777H264Q179 777 179 692V662Q179 637 183 618Z"/>
+    <path fill="url(#enclosure)" d="M183 618 248 306Q260 249 322 249H702Q764 249 776 306L841 618Q845 637 845 662V692Q845 777 760 777H264Q179 777 179 692V662Q179 637 183 618Z"/>
+    <rect x="179" y="594" width="666" height="183" rx="85" fill="url(#faceplate)"/>
+    <rect x="257" y="669" width="322" height="33" rx="16.5" fill="#053673"/>
+    <circle cx="741" cy="685.5" r="24" fill="#00bd82"/>
+  </g>
+</svg>

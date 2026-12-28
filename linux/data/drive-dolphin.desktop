@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;inode/directory;
+Actions=keep;unkeep;free;
+X-KDE-Submenu=Drive
+Icon=com.julianeckert.drive
+
+[Desktop Action keep]
+Name=Always Keep Offline
+Exec=@BIN@/drivectl keep %F
+
+[Desktop Action unkeep]
+Name=Allow Automatic Removal
+Exec=@BIN@/drivectl unkeep %F
+
+[Desktop Action free]
+Name=Remove Download
+Exec=@BIN@/drivectl free %F
