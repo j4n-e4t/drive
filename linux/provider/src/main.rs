@@ -5,7 +5,7 @@ use drive_core::account::Account;
 use drive_core::conflict::Choice;
 use drive_core::domain::IssueKind;
 use drive_core::error::{Error, Result, fail};
-use drive_core::ipc::{Answer, Call, Location, call, is_stopped};
+use drive_core::ipc::{Answer, Call, Location, call, is_stopped, show};
 use drive_core::login::{LoginFlow, address, connect};
 use drive_core::storage::storage_size;
 use std::path::PathBuf;
@@ -49,8 +49,7 @@ async fn command(arguments: &[&str]) -> Result<()> {
         ["reconnect", name] => {
             let account = find(name)?;
             let account = sign_in(LoginFlow::new(address(&account.server)?), account, true).await?;
-            call(&Call::Add { id: account.id }).await?;
-            Ok(())
+            show(&account, true).await
         }
         ["logout", name] => {
             let account = find(name)?;
@@ -133,7 +132,7 @@ async fn login(server: &str, name: Option<&str>) -> Result<()> {
     let server = address(server)?;
     let name = name.map_or_else(|| server.host_str().unwrap_or("Nextcloud").to_string(), String::from);
     let account = sign_in(LoginFlow::new(server.clone()), Account::new(&name, server.as_str(), ""), false).await?;
-    call(&Call::Add { id: account.id.clone() }).await?;
+    show(&account, false).await?;
     let location = locations().await?.into_iter().find(|location| location.id == account.id && !known.contains(location));
     println!("Connected as {}. Your files are in {}", account.user, location.map(|location| location.path.display().to_string()).unwrap_or_default());
     Ok(())

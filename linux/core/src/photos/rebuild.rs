@@ -64,7 +64,7 @@ impl<S: AssetSource, R: RemoteStore> SyncRebuild<'_, S, R> {
         let number = |name: &str, digits: usize| name.len() == digits && name.bytes().all(|byte| byte.is_ascii_digit());
         let mut directories = Vec::new();
         for item in self.remote.contents(self.folder).await?.unwrap_or_default().iter().filter(|item| item.folder) {
-            let directory = format!("{}/{}", self.folder, item.name);
+            let directory = if self.folder.is_empty() { item.name.clone() } else { format!("{}/{}", self.folder, item.name) };
             if item.name == "Undated" {
                 directories.push(directory);
             } else if number(&item.name, 4) {

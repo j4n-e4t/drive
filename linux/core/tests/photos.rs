@@ -455,4 +455,12 @@ async fn photos_reach_nextcloud() {
     assert_eq!(rebuilt, RebuildResult { total: 2, matched: 2, unverified: 0 });
     run().await.unwrap();
     assert_eq!(cloud.state().count("PUT"), 3);
+
+    // Directly in the root
+    let index = SyncIndex::open(&dir.path().join("root.sqlite")).unwrap();
+    SyncEngine { source: &source, remote: &remote, index: &index, folder: "", temporary: dir.path().join("work"),
+        converts_heic: false, on_event: Arc::new(|_| {}) }.run().await.unwrap();
+    assert!(index.remote_paths("live").unwrap().unwrap()[0].starts_with("2024/06/IMG 1_"));
+    let rebuilt = SyncRebuild { source: &source, remote: &remote, index: &index, folder: "" }.run(Arc::new(|_| {})).await.unwrap();
+    assert_eq!(rebuilt, RebuildResult { total: 2, matched: 2, unverified: 0 });
 }

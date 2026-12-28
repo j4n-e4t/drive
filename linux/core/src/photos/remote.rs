@@ -3,7 +3,8 @@ use crate::dav::{Dav, Entry, Time, Upload};
 use crate::error::{Error, Result, fail};
 use std::sync::Arc;
 
-fn parts(path: &str) -> Vec<String> { path.split('/').map(String::from).collect() }
+/// The empty path is the root.
+fn parts(path: &str) -> Vec<String> { path.split('/').filter(|part| !part.is_empty()).map(String::from).collect() }
 
 impl RemoteStore for Dav {
     async fn check_connection(&self) -> Result<()> { self.stat(&[], Entry::ROOT).await.map(|_| ()) }

@@ -1,6 +1,6 @@
 //! The photo sync of one account: its choices, its state and the running task.
 
-use super::engine::{SyncEngine, SyncEvent, SyncFailure};
+use super::engine::{Progress, SyncEngine, SyncEvent, SyncFailure};
 use super::history::{PhotoHistory, Settings};
 use super::index::SyncIndex;
 use super::library::{PhotoLibrary, default_folder};
@@ -141,20 +141,23 @@ impl PhotoBackup {
         Ok(())
     }
 
-    pub fn library(&self, filter: PhotoFilter, reports: bool) -> Result<PhotoLibrary> {
-        let this = self.this.clone();
-        let progress: Option<super::engine::Progress> = reports.then(|| Arc::new(move |fraction| {
-            if let Some(this) = this.upgrade() { this.report("Reading new photos and videos…".into(), Some(fraction)); }
-        }) as _);
+    pub fn library(&self, filter: PhotoFilter, progress: Option<Progress>) -> Result<PhotoLibrary> {
         PhotoLibrary::new(self.state.borrow().source.clone(), filter, progress)
     }
 
+    fn reading(&self) -> Option<Progress> {
+        let this = self.this.clone();
+        Some(Arc::new(move |fraction| {
+            if let Some(this) = this.upgrade() { this.report("Reading new photos and videos…".into(), Some(fraction)); }
+        }))
+    }
+
     /// Counts what the next sync would upload.
-    pub async fn preview(&self) -> Result<()> {
+    pub async fn preview(&self, progress: Progress) -> Result<()> {
         use super::engine::AssetSource;
         let before = self.state();
         if before.running { return Ok(()); }
-        let (ids, _) = self.library(before.filter.clone(), false)?.asset_ids().await?;
+        let (ids, _) = self.library(before.filter.clone(), Some(progress))?.asset_ids().await?;
         let path = self.history.database()?;
         let indexed = if path.exists() { SyncIndex::open(&path)?.synced_ids()? } else { Default::default() };
         let _control = self.control();
@@ -189,7 +192,7 @@ impl PhotoBackup {
 
     pub fn choose_folder(&self, path: &[String]) -> Result<()> {
         let mut control = self.idle()?;
-        if path.is_empty() || !path.iter().all(|name| valid_name(name)) { return fail("Cannot change the destination now."); }
+        if !path.iter().all(|name| valid_name(name)) { return fail("Cannot change the destination now."); }
         let destination = path.join("/");
         if self.state.borrow().folder.as_ref() == Some(&destination) { return Ok(()); }
         self.turn_off(&mut control)?;
@@ -283,7 +286,7 @@ impl PhotoBackup {
 
     async fn sync(&self, folder: &str) -> Result<()> {
         let before = self.state();
-        let source = self.library(before.filter, true)?;
+        let source = self.library(before.filter, self.reading())?;
         let remote = Dav::new(self.account.clone(), self.account.credentials().await?);
         let index = SyncIndex::open(&self.history.database()?)?;
         let this = self.this.clone();
@@ -307,7 +310,7 @@ impl PhotoBackup {
         let stop = control.stop.clone();
         control.task = Some(self.runtime.spawn(async move {
             let work = async {
-                let source = this.library(PhotoFilter::default(), true)?;
+                let source = this.library(PhotoFilter::default(), this.reading())?;
                 let remote = Dav::new(this.account.clone(), this.account.credentials().await?);
                 let index = SyncIndex::open(&this.history.database()?)?;
                 let weak = this.this.clone();

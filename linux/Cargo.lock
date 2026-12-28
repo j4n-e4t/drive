@@ -462,13 +462,14 @@ name = "drive-app"
 version = "0.1.1"
 dependencies = [
  "async-channel",
+ "chrono",
  "drive-core",
  "gtk4",
  "ksni",
  "libadwaita",
- "serde_json",
+ "libc",
  "tokio",
- "zbus",
+ "tokio-util",
 ]
 
 [[package]]
@@ -3581,8 +3582,5 @@ checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
 dependencies = [
  "futures-core",
  "futures-io",
- "libc",
  "tracing",
- "windows-sys 0.61.2",
- "zocket",
 ]
