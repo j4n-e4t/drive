@@ -2,12 +2,17 @@ name: Drive
 options:
   deploymentTarget:
     macOS: '15.0'
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.11.1
 settings:
   SWIFT_VERSION: '5.0'
   DEVELOPMENT_TEAM: 43HS4Y378Z
   CODE_SIGN_STYLE: Automatic
-  CURRENT_PROJECT_VERSION: 1
-  MARKETING_VERSION: 0.1.0
+  # Raise both for every release. Updates go by the first one.
+  CURRENT_PROJECT_VERSION: 2
+  MARKETING_VERSION: 0.1.1
   # Holds the accounts, app passwords and photo index. Changing it loses them.
   DRIVE_GROUP: $(DEVELOPMENT_TEAM).com.julianeckert.drive.shared
   CODE_SIGN_ENTITLEMENTS: Drive.entitlements
@@ -20,6 +25,7 @@ targets:
     dependencies:
       - target: DriveProvider
       - target: DriveActivity
+      - package: Sparkle
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.julianeckert.drive
       CODE_SIGN_ENTITLEMENTS: App/Drive.entitlements
@@ -32,7 +38,13 @@ targets:
         NSSupportsLiveActivities: true
         NSPhotoLibraryUsageDescription: Drive reads your original photos and videos to back them up to your selected Nextcloud account. It never changes or deletes items in Photos.
         CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         DriveGroup: $(DRIVE_GROUP)
+        SUFeedURL: https://github.com/j4n-e4t/drive/releases/latest/download/appcast.xml
+        # The private half is in the release Mac's keychain. Losing it breaks updates.
+        SUPublicEDKey: 9yjPy0BzIBtH92JkpM8Q8o96OVG2V4E+TW6Go1rn0rk=
+        SUEnableAutomaticChecks: true
+        SUEnableInstallerLauncherService: true
   DriveActivity:
     platform: macOS
     type: app-extension
@@ -47,6 +59,7 @@ targets:
       properties:
         CFBundleDisplayName: Drive
         CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
   DriveProvider:
@@ -62,6 +75,7 @@ targets:
       properties:
         DriveGroup: $(DRIVE_GROUP)
         CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleIcons:
           CFBundlePrimaryIcon:
             CFBundleSymbolName: DriveSidebar

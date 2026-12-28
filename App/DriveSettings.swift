@@ -3,6 +3,7 @@ import SwiftUI
 
 struct DriveSettings: View {
     let sync: SyncStatus
+    let updates: UpdateCheck
     private let service = SMAppService.mainApp
     @State private var status = SMAppService.mainApp.status
     @State private var errorMessage: String?
@@ -20,6 +21,20 @@ struct DriveSettings: View {
                 }
                 if let errorMessage {
                     Text(errorMessage).foregroundStyle(.red)
+                }
+            }
+            Section("Updates") {
+                Toggle("Check for updates automatically", isOn: Binding(
+                    get: { updates.checksAutomatically }, set: updates.setChecksAutomatically
+                ))
+                Toggle("Download and install updates automatically", isOn: Binding(
+                    get: { updates.installsAutomatically }, set: updates.setInstallsAutomatically
+                )).disabled(!updates.checksAutomatically)
+                LabeledContent {
+                    Button(updates.available == nil ? "Check Now" : "Update…") { updates.check() }.disabled(!updates.canCheck)
+                } label: {
+                    Text("Version \(updates.current)")
+                    if let version = updates.available { Text("Drive \(version) is available.") }
                 }
             }
             PhotoDatabaseSettings(backups: sync.backups.values.sorted { $0.account.name < $1.account.name })

@@ -1,10 +1,14 @@
 import SwiftUI
 import FileProvider
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    let updates = UpdateCheck()
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        updates.start()
         // Left over if the app crashed during a sync.
         if #available(macOS 27.3, *) { Task { await PhotoActivity.endAll() } }
     }
@@ -29,17 +33,22 @@ struct DriveApp: App {
 
     var body: some Scene {
         Window("Drive", id: "accounts") {
-            Accounts(accounts: $accounts, registered: $registered, sync: sync).frame(minWidth: 720, minHeight: 490)
-        }.defaultSize(width: 820, height: 560)
+            Accounts(accounts: $accounts, registered: $registered, sync: sync, updates: delegate.updates)
+                .frame(minWidth: 720, minHeight: 490)
+        }
+        .defaultSize(width: 820, height: 560)
+        .commands {
+            CommandGroup(after: .appInfo) { UpdateButton(updates: delegate.updates) }
+        }
         WindowGroup("Photo Sync", id: "photos", for: String.self) { $account in
             PhotoWindow(backup: account.flatMap { sync.backups[$0] })
         }
         .windowResizability(.contentSize)
         .restorationBehavior(.disabled)
         .commandsRemoved()
-        Settings { DriveSettings(sync: sync) }
+        Settings { DriveSettings(sync: sync, updates: delegate.updates) }
         MenuBarExtra {
-            DriveMenu(accounts: accounts.filter { registered.contains($0.id) }, sync: sync)
+            DriveMenu(accounts: accounts.filter { registered.contains($0.id) }, sync: sync, updates: delegate.updates)
         } label: {
             Image(systemName: sync.errorCount > 0 ? "exclamationmark.icloud" : "icloud")
                 .accessibilityLabel(sync.errorCount > 0 ? "Drive · Sync error" : "Drive")
@@ -64,10 +73,23 @@ private struct PhotoWindow: View {
     }
 }
 
+private struct UpdateButton: View {
+    let updates: UpdateCheck
+
+    var body: some View {
+        if let version = updates.available {
+            Button("Update to Drive \(version)…") { updates.check() }.disabled(!updates.canCheck)
+        } else {
+            Button("Check for Updates…") { updates.check() }.disabled(!updates.canCheck)
+        }
+    }
+}
+
 private struct DriveMenu: View {
     @Environment(\.openWindow) private var openWindow
     let accounts: [Account]
     let sync: SyncStatus
+    let updates: UpdateCheck
 
     var body: some View {
         if sync.errorCount > 0 {
@@ -88,6 +110,7 @@ private struct DriveMenu: View {
         }
         Divider()
         SettingsLink { Text("Settings…") }
+        UpdateButton(updates: updates)
         Divider()
         Button("Quit Drive") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
@@ -158,6 +181,7 @@ struct Accounts: View {
     @Binding var accounts: [Account]
     @Binding var registered: Set<String>
     let sync: SyncStatus
+    let updates: UpdateCheck
     @State private var avatar: NSImage?
     @State private var online = "Checking…"
     @State private var local = "Checking…"
@@ -183,6 +207,15 @@ struct Accounts: View {
             .navigationTitle("Accounts")
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
+                    if let version = updates.available {
+                        Divider()
+                        Button("Get \(version)…", systemImage: "arrow.down.circle.fill") { updates.check() }
+                            .help("Drive \(version) is available")
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.tint)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                    }
                     Divider()
                     Button("Add Account…", systemImage: "plus") {
                         editing = Account(name: "", server: URL(string: "https://")!, user: "")

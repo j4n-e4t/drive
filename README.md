@@ -39,6 +39,7 @@ A native Nextcloud drive for macOS.
 - Sign in through your browser (Nextcloud Login Flow v2)
 - Menu bar icon, start at login
 - Storage usage, pending changes and recent activity
+- Built-in updates from GitHub releases, using [Sparkle](https://sparkle-project.org)
 
 ## Limitations
 
@@ -56,6 +57,10 @@ open Drive.xcodeproj
 ```
 
 To sign it, set your own `DEVELOPMENT_TEAM` and bundle IDs in `project.yml`.
+
+## Release
+
+Raise `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml`, commit, then run `scripts/release.sh notes.md`. It builds, notarizes and signs the update, and prints the command that publishes it. Every release needs its `appcast.xml`: installed copies read it from the latest release.
 
 ## License
 

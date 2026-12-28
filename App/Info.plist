@@ -19,12 +19,20 @@
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>DriveGroup</key>
 	<string>$(DRIVE_GROUP)</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Drive reads your original photos and videos to back them up to your selected Nextcloud account. It never changes or deletes items in Photos.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUEnableInstallerLauncherService</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/j4n-e4t/drive/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>9yjPy0BzIBtH92JkpM8Q8o96OVG2V4E+TW6Go1rn0rk=</string>
 </dict>
 </plist>
