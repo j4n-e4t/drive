@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use drive_core::conflict::{Choice, Conflict};
-use drive_core::dav::{Dav, Entry, FileUpload, now};
+use drive_core::dav::{Dav, Entry, FileUpload, Version, now};
 use drive_core::error::{DavConflict, Error};
 use drive_core::index::Index;
 use drive_core::modification::copy_name;
@@ -146,7 +146,7 @@ async fn transport() {
     assert_eq!(part.next().await.unwrap(), Some((1, "es".into())));
     assert_eq!(part.next().await.unwrap(), None);
 
-    let upload = || Some(FileUpload::open(&local).unwrap() as Arc<_>);
+    let upload = || Some(open(&local) as Arc<_>);
     dav.write("PUT", &item.path, None, upload(), None).await.unwrap();
     assert_eq!(dav.write("PUT", &item.path, Some("\"old\""), upload(), None).await, Err(Error::Conflict(DavConflict::Changed)));
     assert!(dav.write("DELETE", &item.path, None, None, None).await.is_err(), "no version");
@@ -186,7 +186,7 @@ async fn conflicts() {
     let directory = tempfile::tempdir().unwrap();
     let local = directory.path().join("local");
     std::fs::write(&local, "mine").unwrap();
-    let file = || FileUpload::open(&local).unwrap() as Arc<_>;
+    let file = || open(&local) as Arc<_>;
     let reset = || {
         let mut state = cloud.state();
         for path in ["a.txt", "Folder"] { state.remove(path); }
@@ -253,4 +253,8 @@ async fn conflicts() {
 fn copy_names() {
     assert!(copy_name("a.tar.gz", 0).ends_with(").gz") && copy_name("a.tar.gz", 0).starts_with("a.tar (conflicted copy "));
     for name in ["README", ".profile", "ends."] { assert!(copy_name(name, 0).starts_with(&format!("{name} (conflicted copy "))); }
+}
+
+fn open(path: &std::path::Path) -> Arc<FileUpload> {
+    FileUpload::open(path, Version::of(&std::fs::metadata(path).unwrap())).unwrap()
 }

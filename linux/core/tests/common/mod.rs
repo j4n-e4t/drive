@@ -45,7 +45,8 @@ impl Reply {
 pub async fn serve(answer: impl Fn(Call) -> Reply + Send + Sync + 'static) -> reqwest::Client {
     let certified = rcgen::generate_simple_self_signed([HOST.to_string()]).unwrap();
     let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-    let config = tokio_rustls::rustls::ServerConfig::builder().with_no_client_auth()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_no_client_auth()
         .with_single_cert(vec![certified.cert.der().clone()], key).unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

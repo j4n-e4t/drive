@@ -88,20 +88,38 @@ pub trait Upload: Send + Sync + 'static {
     fn read(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize>;
 }
 
-pub struct FileUpload { file: std::fs::File, size: u64 }
+/// Tells two states of a local file apart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Version { pub size: u64, pub modified: Time }
+
+impl Version {
+    pub fn of(data: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self { size: data.len(), modified: data.mtime().saturating_mul(NANOS).saturating_add(data.mtime_nsec()) }
+    }
+
+    pub fn check(&self, data: &std::fs::Metadata) -> Result<()> {
+        if Self::of(data) == *self { Ok(()) } else { fail("The file changed in the meantime. It is uploaded with the next sync.") }
+    }
+}
+
+/// One version of a local file. Stops the upload if somebody changes the file.
+pub struct FileUpload { file: std::fs::File, version: Version }
 
 impl FileUpload {
-    pub fn open(path: &Path) -> Result<Arc<Self>> {
+    pub fn open(path: &Path, version: Version) -> Result<Arc<Self>> {
         let file = std::fs::File::open(path)?;
-        let size = file.metadata()?.len();
-        Ok(Arc::new(Self { file, size }))
+        version.check(&file.metadata()?)?;
+        Ok(Arc::new(Self { file, version }))
     }
 }
 
 impl Upload for FileUpload {
-    fn size(&self) -> u64 { self.size }
+    fn size(&self) -> u64 { self.version.size }
     fn read(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
-        std::os::unix::fs::FileExt::read_at(&self.file, buffer, offset)
+        let count = std::os::unix::fs::FileExt::read_at(&self.file, buffer, offset)?;
+        self.version.check(&self.file.metadata()?).map_err(std::io::Error::other)?;
+        Ok(count)
     }
 }
 

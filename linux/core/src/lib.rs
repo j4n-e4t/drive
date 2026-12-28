@@ -9,5 +9,7 @@ pub mod ipc;
 mod listing;
 pub mod login;
 pub mod modification;
+pub mod photos;
 pub mod replica;
 pub mod storage;
+pub mod update;
