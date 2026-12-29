@@ -93,6 +93,7 @@ Without a desktop, `drivectl login cloud.example.com` connects an account and `d
 - A notification shows the progress of manual photo syncs instead of a Live Activity.
 - GNOME shows the tray icon only with the AppIndicator extension. The menu in the window has the same commands.
 - File managers may need F5 to show changes that others made, and download pictures to draw previews.
+- New and changed files get the time of the upload as their date.
 - The file system has no symbolic links, hard links or permissions, because Nextcloud does not store them.
 - Quitting the app leaves the files in place, `drivectl quit` takes them away.
 
