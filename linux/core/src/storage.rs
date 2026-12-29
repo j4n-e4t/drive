@@ -35,7 +35,7 @@ pub fn grouped(number: usize) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (position, digit) in digits.chars().enumerate() {
-        if position > 0 && (digits.len() - position) % 3 == 0 { text.push(','); }
+        if position > 0 && (digits.len() - position).is_multiple_of(3) { text.push(','); }
         text.push(digit);
     }
     text

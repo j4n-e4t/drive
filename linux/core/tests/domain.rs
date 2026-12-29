@@ -639,6 +639,14 @@ fn outdated_listings_keep_own_changes() {
     replica.merge(vec![folder.clone()]);
     assert!(replica.index.lookup("2").is_err());
 
+    // The folder changed again while this computer renamed it. The version from before must not hide that.
+    let newer = Entry { etag: "\"2\"".into(), ..folder.clone() };
+    replica.merge(vec![folder.clone()]);
+    replica.merge(vec![entry(Entry::ROOT, Entry::ROOT, &[]), newer]);
+    replica.record(folder.clone());
+    assert_ne!(replica.index.listings["1"], folder.etag, "looks again");
+    assert_ne!(replica.index.listings[Entry::ROOT], folder.etag, "looks again");
+
     // Another client replaced the folder while this computer moved something into it.
     let other = entry("3", Entry::ROOT, &["x"]);
     let moved = |parent: &str| entry("4", parent, &["x", "z"]);

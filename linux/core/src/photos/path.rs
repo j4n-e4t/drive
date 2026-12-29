@@ -1,7 +1,9 @@
 //! Builds remote paths that depend only on the asset itself, so an interrupted
 //! upload is retried at the same location instead of creating a duplicate.
 //!
-//!     Pictures/2024/06/IMG_1234_a1b2c3d4e5f6.HEIC
+//! ```text
+//! Pictures/2024/06/IMG_1234_a1b2c3d4e5f6.HEIC
+//! ```
 //!
 //! The hash of the asset ID keeps apart the many different photos that share a
 //! camera filename. Files of one asset share the hash, so the two halves of a

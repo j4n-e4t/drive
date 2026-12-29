@@ -578,17 +578,21 @@ impl Replica {
     pub fn record(&mut self, entry: Entry) {
         self.recent.insert(entry.id.clone());
         let (id, parent) = (entry.id.clone(), entry.parent.clone());
-        let old = self.index.items.get(&id).map(|old| old.parent.clone()).filter(|old| *old != parent);
+        let known = self.index.items.get(&id);
+        // A refresh during the change may know something newer, like another change, a deletion or a new folder at this
+        // path. It would not look there again, so this makes sure that the next one does.
+        let same = known.is_some_and(|known| known.parent == parent && known.etag == entry.etag && known.path == entry.path);
+        let folders = [known.map_or(&parent, |known| &known.parent), &id].map(String::clone);
         self.index.put(entry);
-        // Another client may have replaced the folder at this path during the change. Then the item is in the new one,
-        // and that may be listed already. So the next refresh looks again.
-        if let Some(old) = old && self.index.listings.contains_key(&old) { self.look_again(old); }
+        if !same { for folder in folders { self.look_again(folder); } }
         if parent != Entry::ROOT && !self.index.items.contains_key(&parent) { self.index.follow(&id, &parent); }
     }
 
+    /// Lists a folder again with the next refresh, if it is known.
     fn look_again(&mut self, folder: String) {
-        self.index.touched.insert(folder.clone());
-        self.index.listings.insert(folder, String::new());
+        let Some(listing) = self.index.listings.get_mut(&folder) else { return };
+        listing.clear();
+        self.index.touched.insert(folder);
     }
 
     pub fn forget(&mut self, id: &str) {
@@ -1052,6 +1056,8 @@ impl Replica {
                 self.restore(id);
             }
             Err(Error::DirectoryNotEmpty) => self.restore(id),
+            // It starts again in a moment.
+            Err(Error::Interrupted) => if let Some(tomb) = self.tombs.get_mut(id) { tomb.changed = Instant::now(); },
             Err(error) => if let Some(tomb) = self.tombs.get_mut(id) { tomb.fault = Some(Fault { error, retry }); },
         }
         self.apply(false);

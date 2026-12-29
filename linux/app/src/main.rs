@@ -72,7 +72,7 @@ fn main() -> glib::ExitCode {
 
 fn actions(app: &adw::Application, model: &Rc<Model>) {
     let add = |name: &str, run: fn(&Rc<Model>, &str)| {
-        let parameter = (name == "open").then(|| glib::VariantTy::STRING);
+        let parameter = (name == "open").then_some(glib::VariantTy::STRING);
         let action = gio::SimpleAction::new(name, parameter);
         action.connect_activate(glib::clone!(#[weak] model, move |_, target| {
             run(&model, target.and_then(|target| target.str()).unwrap_or(""));

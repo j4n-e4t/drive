@@ -494,10 +494,13 @@ impl Domain {
         let error = match work {
             Work::Delete(id, tomb) => {
                 let mut result = self.delete(&id, &tomb).await;
-                if result == Err(Error::NoSuchItem) && self.entry(&id).is_ok() {
-                    // Deleted, or moved by another client since the last refresh.
+                for _ in 0..2 {
+                    if result != Err(Error::NoSuchItem) { break; }
+                    // Deleted, or moved since the last refresh, maybe together with its folder.
                     result = match self.refresh().await { Ok(()) => self.delete(&id, &tomb).await, error => error };
+                    if self.entry(&id).is_err() { break; }
                 }
+                if result == Err(Error::NoSuchItem) && self.replica().index.is_missing(&id) { result = Err(Error::Interrupted); }
                 let error = result.clone().err().filter(|error| *error != Error::NoSuchItem);
                 let retry = error.as_ref().and_then(|error| self.note_failure(error));
                 if error.is_none() { self.account.remove_conflict(&id); }
@@ -554,12 +557,14 @@ impl Domain {
 
     /// The item as it is on the server now, or none if it was deleted there.
     async fn current(&self, id: &str, dav: &Dav) -> Result<Option<Entry>> {
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             // It may have been moved by another client since the last refresh.
-            if attempt == 1 { self.refresh().await?; }
+            if attempt > 0 { self.refresh().await?; }
             let Ok(known) = self.entry(id) else { continue };
             if let Some(found) = dav.find(&known.path, &known.parent).await?.filter(|found| found.id == id) { return Ok(Some(found)); }
         }
+        // The last refresh was not able to tell.
+        if self.replica().index.is_missing(id) { return Err(Error::Interrupted); }
         Ok(None)
     }
 

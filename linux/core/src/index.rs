@@ -192,5 +192,9 @@ impl Index {
     pub fn is_outdated(&self) -> bool {
         self.listings.iter().any(|(id, etag)| self.items.get(id).is_some_and(|entry| entry.etag != *etag))
     }
+
+    /// Whether it may still turn up in another folder.
+    pub fn is_missing(&self, id: &str) -> bool { self.removed.contains_key(id) }
+
     pub fn has_removed(&self) -> bool { !self.removed.is_empty() }
 }
