@@ -298,6 +298,7 @@ impl Replica {
         while current != ROOT && let Some(node) = self.nodes.get(&current) {
             names.push(node.name.as_str());
             current = node.parent;
+            if names.len() > self.nodes.len() { break; }
         }
         names.iter().rev().collect()
     }
@@ -557,7 +558,9 @@ impl Replica {
     /// Takes over a listing, except for items that this computer changed after it was requested.
     pub fn merge(&mut self, mut listing: Vec<Entry>) {
         let id = listing[0].id.clone();
-        if !listing.iter().any(|entry| self.recent.contains(&entry.id)) { return self.index.merge(listing); }
+        // Also those that are missing in the listing, because they were created after it.
+        let outdated = listing.iter().map(|entry| &entry.id).chain(self.index.children(&id).map(|entry| &entry.id)).any(|id| self.recent.contains(id));
+        if !outdated { return self.index.merge(listing); }
         if self.recent.contains(&id) {
             let Some(folder) = self.index.items.get(&id).cloned() else { return };
             let depth = listing[0].path.len();
@@ -568,13 +571,24 @@ impl Replica {
         listing.extend(self.index.children(&id).filter(|entry| self.recent.contains(&entry.id)).cloned());
         self.index.merge(listing);
         // Not the whole truth, so the next refresh looks again.
-        self.index.listings.insert(id, String::new());
+        self.look_again(id);
     }
 
     /// Records the result of an own change.
     pub fn record(&mut self, entry: Entry) {
         self.recent.insert(entry.id.clone());
+        let (id, parent) = (entry.id.clone(), entry.parent.clone());
+        let old = self.index.items.get(&id).map(|old| old.parent.clone()).filter(|old| *old != parent);
         self.index.put(entry);
+        // Another client may have replaced the folder at this path during the change. Then the item is in the new one,
+        // and that may be listed already. So the next refresh looks again.
+        if let Some(old) = old && self.index.listings.contains_key(&old) { self.look_again(old); }
+        if parent != Entry::ROOT && !self.index.items.contains_key(&parent) { self.index.follow(&id, &parent); }
+    }
+
+    fn look_again(&mut self, folder: String) {
+        self.index.touched.insert(folder.clone());
+        self.index.listings.insert(folder, String::new());
     }
 
     pub fn forget(&mut self, id: &str) {
@@ -636,6 +650,7 @@ impl Replica {
             known.push(ino);
         }
         for (ino, (parent, name)) in moves {
+            self.untangle(ino, parent);
             self.make_room(parent, &name);
             let node = self.nodes.get_mut(&ino).expect("nothing was removed");
             node.parent = parent;
@@ -645,6 +660,39 @@ impl Replica {
         }
         for ino in known { self.settle(ino); }
         for entry in added { self.add(entry); }
+    }
+
+    /// The server moved a folder into one that was moved into it here at the same time. Undoes the move here,
+    /// because Nextcloud would refuse it.
+    fn untangle(&mut self, ino: u64, parent: u64) {
+        loop {
+            let mut chain = Vec::new();
+            let mut place = parent;
+            while place != ino {
+                if place == ROOT || chain.len() > self.nodes.len() { return; }
+                chain.push(place);
+                match self.nodes.get(&place) { Some(node) => place = node.parent, None => return }
+            }
+            // On the server they are not inside each other, so one of them was moved here.
+            let moved = chain.iter().find_map(|place| {
+                let node = &self.nodes[place];
+                let (parent, name) = node.base.clone()?;
+                let parent = self.by_remote.get(&parent).copied().unwrap_or(ROOT);
+                (parent != node.parent).then_some((*place, parent, name))
+            });
+            let Some(first) = chain.first() else { return };
+            let (place, parent, name) = moved.unwrap_or_else(|| (*first, ROOT, self.nodes[first].name.clone()));
+            self.detach_name(place);
+            // Its old place may be inside it by now. Every step puts one more folder back, so this ends.
+            self.untangle(place, parent);
+            self.make_room(parent, &name);
+            let node = self.nodes.get_mut(&place).expect("just looked up");
+            node.parent = parent;
+            node.name = name.clone();
+            self.children.entry(parent).or_default().insert(name, place);
+            self.note(place);
+            self.note_children(place);
+        }
     }
 
     /// A remote item has the name of a local one that is not uploaded yet.
@@ -827,10 +875,29 @@ impl Replica {
             for _ in 0..blocked.len() {
                 let Some(next) = blocked.get(&current) else { break };
                 current = *next;
-                if current == *start { return Next::Run(Work::Detour(self.job(current))); }
+                if current == *start {
+                    if let Some(job) = self.detour(current) { return Next::Run(Work::Detour(job)); }
+                    break;
+                }
             }
         }
         Next::Idle
+    }
+
+    /// Only an item on the server occupies a name there. It goes as near to its new place as possible,
+    /// because its old folder may be waiting to be deleted.
+    fn detour(&self, ino: u64) -> Option<Job> {
+        let node = &self.nodes[&ino];
+        let from = self.index.items.get(node.remote.as_ref()?)?;
+        let mut folder = self.nodes.get(&node.parent);
+        let parent = loop {
+            let Some(place) = folder else { break Entry::ROOT.into() };
+            let known = place.remote.as_ref().and_then(|id| self.index.items.get(id));
+            if let Some(entry) = known && !entry.path.starts_with(&from.path) { break entry.id.clone(); }
+            folder = if place.ino == ROOT { None } else { self.nodes.get(&place.parent) };
+        };
+        if self.clashes(node.remote.as_ref(), &parent, &node.name, Some(&from.parent)) { return None; }
+        Some(Job { parent, ..self.job(ino) })
     }
 
     fn job(&self, ino: u64) -> Job {
@@ -893,6 +960,17 @@ impl Replica {
         if let Some(old) = &job.remote && *old != id { self.by_remote.remove(old); }
         if let Some(other) = self.by_remote.get(&id).copied() && other != ino {
             // A folder with this name was already there. Everything belongs into one.
+            if self.subtree(other).contains(&ino) {
+                // It cannot stay inside itself, so it goes where the server has it.
+                let parent = self.by_remote.get(&version.parent).copied().unwrap_or(ROOT);
+                self.detach_name(ino);
+                self.untangle(other, parent);
+                self.make_room(parent, &version.name);
+                let node = self.nodes.get_mut(&ino).expect("just looked up");
+                node.parent = parent;
+                node.name = version.name.clone();
+                self.children.entry(parent).or_default().insert(version.name.clone(), ino);
+            }
             for child in self.children(other).map(|node| node.ino).collect::<Vec<_>>() {
                 let name = self.nodes[&child].name.clone();
                 self.make_room(ino, &name);
@@ -958,6 +1036,8 @@ impl Replica {
             }
             self.note(job.ino);
             if gone { self.vanish(job.ino); }
+            // The server may have a new version since the change began.
+            self.settle(job.ino);
         }
         self.apply(false);
     }

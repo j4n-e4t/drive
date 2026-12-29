@@ -5,9 +5,10 @@ mod common;
 use common::*;
 use drive_core::account::{Account, Credentials};
 use drive_core::conflict::Choice;
+use drive_core::dav::Entry;
 use drive_core::domain::{Domain, IssueKind};
 use drive_core::error::{Error, Result};
-use drive_core::replica::ROOT;
+use drive_core::replica::{ROOT, Replica};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +54,14 @@ impl Desk {
     }
 
     async fn read(&self, path: &str) -> Result<String> {
+        match self.try_read(path).await {
+            // The kernel looks for the name again, once.
+            Err(Error::Io { code: libc::ESTALE, .. }) => self.try_read(path).await,
+            result => result,
+        }
+    }
+
+    async fn try_read(&self, path: &str) -> Result<String> {
         let ino = self.find(path).await?;
         let content = self.domain.open_file(ino, false, false).await?;
         let data = self.domain.read(&content, 0, 1 << 20).await;
@@ -104,7 +113,8 @@ impl Desk {
 
     fn idle(&self) -> bool {
         let replica = self.domain.replica();
-        replica.pending().next().is_none() && replica.tombs.is_empty()
+        // A change that was taken back while it was sent is pending again after the answer.
+        replica.pending().next().is_none() && replica.tombs.is_empty() && replica.nodes.values().all(|node| !node.busy)
     }
 
     async fn synced(&self) {
@@ -125,7 +135,7 @@ impl Desk {
             let children: Vec<_> = self.domain.replica().children(ino).map(|node| (node.ino, node.name.clone(), node.folder)).collect();
             for (ino, name, folder) in children {
                 let path = if path.is_empty() { name } else { format!("{path}/{name}") };
-                all.push((path.clone(), if folder { None } else { Some(self.read(&path).await.unwrap()) }));
+                all.push((path.clone(), if folder { None } else { Some(self.read(&path).await.unwrap_or_else(|error| format!("unreadable: {error:?}"))) }));
                 if folder { folders.push((ino, path)); }
             }
         }
@@ -446,6 +456,25 @@ async fn same_name_on_both_sides() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn folders_move_into_each_other() {
+    let mut desk = Desk::new(|state| {
+        for folder in ["a", "b"] { state.folder(folder); state.put(&format!("{folder}/file"), folder); }
+    }).await;
+    desk.tree().await;
+    // Not sent before the other change arrives.
+    desk.domain.replica().settle = Duration::from_secs(1);
+    desk.rename("b", "a/b").await.unwrap();
+    desk.cloud.state().rename("a", "b/a");
+    desk.domain.refresh().await.unwrap();
+    assert_eq!(desk.read("b/a/file").await.unwrap(), "a");
+    desk.synced().await;
+    desk.assert_equal().await;
+    assert_eq!(desk.cloud.state().paths(), ["b", "b/a", "b/a/file", "b/file"]);
+    desk.restart().await;
+    desk.assert_equal().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn keeping_and_removing_downloads() {
     let desk = Desk::new(|state| {
         state.folder("f");
@@ -587,4 +616,56 @@ async fn random_local_changes() {
 async fn random_changes_on_both_sides() {
     let runs = seeds(100).map(|seed| tokio::spawn(chaos(seed, true)));
     for run in runs.collect::<Vec<_>>() { run.await.unwrap(); }
+}
+
+/// The answer to a listing may be older than a change of this computer that was confirmed first.
+#[test]
+fn outdated_listings_keep_own_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut replica = Replica::open(&directory.path().join("sqlite"), &directory.path().join("contents")).unwrap();
+    let entry = |id: &str, parent: &str, path: &[&str]| Entry {
+        id: id.into(), parent: parent.into(), path: path.iter().map(|name| name.to_string()).collect(),
+        folder: true, etag: "\"1\"".into(), size: None, modified: None, pinned: false,
+    };
+    let (root, folder, new) = (entry(Entry::ROOT, Entry::ROOT, &[]), entry("1", Entry::ROOT, &["x"]), entry("2", "1", &["x", "y"]));
+    replica.merge(vec![root, folder.clone()]);
+    replica.apply(false);
+    replica.begin_listing();
+    replica.record(new);
+    replica.merge(vec![folder.clone()]);
+    assert!(replica.index.lookup("2").is_ok());
+    // A later answer without it means that it was deleted.
+    replica.begin_listing();
+    replica.merge(vec![folder.clone()]);
+    assert!(replica.index.lookup("2").is_err());
+
+    // Another client replaced the folder while this computer moved something into it.
+    let other = entry("3", Entry::ROOT, &["x"]);
+    let moved = |parent: &str| entry("4", parent, &["x", "z"]);
+    replica.begin_listing();
+    replica.merge(vec![entry(Entry::ROOT, Entry::ROOT, &[]), other.clone()]);
+    replica.merge(vec![other.clone(), moved("3")]);
+    replica.record(moved("1"));
+    assert_ne!(replica.index.listings["3"], other.etag, "looks again");
+    replica.begin_listing();
+    replica.merge(vec![other, moved("3")]);
+    assert_eq!(replica.index.lookup("4").unwrap().parent, "3");
+
+    // A folder that moves brings back what is inside, but not what was deleted before.
+    let root = entry(Entry::ROOT, Entry::ROOT, &[]);
+    let folder = |path: &[&str]| entry("5", Entry::ROOT, path);
+    replica.begin_listing();
+    replica.merge(vec![root.clone(), folder(&["y"])]);
+    replica.merge(vec![folder(&["y"]), entry("6", "5", &["y", "stays"]), entry("7", "5", &["y", "goes"])]);
+    replica.merge(vec![folder(&["y"]), entry("6", "5", &["y", "stays"])]);
+    replica.merge(vec![root.clone()]);
+    replica.merge(vec![root.clone(), folder(&["renamed"])]);
+    assert_eq!(replica.index.lookup("6").unwrap().path, ["renamed", "stays"]);
+    assert!(replica.index.lookup("7").is_err());
+
+    // The same for a change of this computer that is confirmed while its folder is missing.
+    replica.merge(vec![root.clone()]);
+    replica.record(entry("6", "5", &["renamed", "stays"]));
+    replica.merge(vec![root, folder(&["again"])]);
+    assert_eq!(replica.index.lookup("6").unwrap().path, ["again", "stays"]);
 }

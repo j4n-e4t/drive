@@ -17,7 +17,7 @@
 
 <p align="center"><sub>Screenshots use made-up data.</sub></p>
 
-A native Nextcloud drive for macOS.
+A native Nextcloud drive for macOS and [Linux](#linux).
 
 ## Features
 
@@ -58,9 +58,58 @@ open Drive.xcodeproj
 
 To sign it, set your own `DEVELOPMENT_TEAM` and bundle IDs in `project.yml`.
 
+## Linux
+
+[`linux/`](linux) holds a port of the app to Rust. Files appear in a FUSE file system under `~/Drive` and download while programs read them: a video plays before it is complete. It has the same features as the macOS app, in a GTK window, with a tray icon and the `drivectl` command.
+
+<p align="center"><img src="assets/screenshots/linux-accounts.png" width="760" alt="The Drive window on Linux with an account, storage usage, a sync conflict and recent activity"></p>
+
+**Install**
+
+Requires GTK 4.14, libadwaita 1.5, libheif 1.17 and FUSE 3, for example Ubuntu 24.04 or Debian 13, and [Rust](https://rustup.rs) 1.95 or later.
+
+```sh
+# Ubuntu and Debian
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libheif-dev libheif-plugin-libde265 fuse3
+# Fedora (HEIC needs libheif-freeworld from RPM Fusion)
+sudo dnf install gcc pkgconf gtk4-devel libadwaita-devel libheif-devel fuse3
+# Arch
+sudo pacman -S --needed base-devel gtk4 libadwaita libheif fuse3
+```
+
+```sh
+linux/install.sh              # into ~/.local, for this user
+linux/install.sh --uninstall
+```
+
+Then open Drive from your applications. For the commands in the context menu of GNOME Files, install `python3-nautilus` (Fedora and Arch: `nautilus-python`) and restart Files with `nautilus -q`. Dolphin shows them under Drive.
+
+Without a desktop, `drivectl login cloud.example.com` connects an account and `drivectl help` lists the rest.
+
+**Differences from macOS**
+
+- Photo backup reads a folder, by default your pictures folder, because there is no Apple Photos. Its subfolders are the albums, and five stars mark a favourite.
+- HEIC to JPEG conversion leaves out the HDR gain map.
+- A notification shows the progress of manual photo syncs instead of a Live Activity.
+- GNOME shows the tray icon only with the AppIndicator extension. The menu in the window has the same commands.
+- File managers may need F5 to show changes that others made, and download pictures to draw previews.
+- The file system has no symbolic links, hard links or permissions, because Nextcloud does not store them.
+- Quitting the app leaves the files in place, `drivectl quit` takes them away.
+
+**Test**
+
+```sh
+cd linux
+cargo test
+cargo run --bin drivectl -- provider   # in one terminal
+cargo run --bin drive                  # in another
+```
+
 ## Release
 
 Raise `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml`, commit, then run `scripts/release.sh notes.md`. It builds, notarizes and signs the update, and prints the command that publishes it. Every release needs its `appcast.xml`: installed copies read it from the latest release.
+
+For Linux, raise `version` in `linux/Cargo.toml` to the same number and run `scripts/release-linux.sh notes.md` on the oldest system to support. It signs with the same key and prints the command that adds its two files to the release. Until a release has them, installed copies on Linux find no update.
 
 ## License
 

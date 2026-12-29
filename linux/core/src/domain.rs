@@ -176,7 +176,7 @@ impl Domain {
 
     /// Lists one folder now, `unless` this node was listed by somebody else in the meantime.
     async fn fetch_folder(&self, id: &str, unless: Option<u64>) -> Result<()> {
-        let missing = {
+        let incomplete = {
             let _guard = self.listing.lock().await;
             if let Some(ino) = unless {
                 let replica = self.replica();
@@ -187,10 +187,11 @@ impl Domain {
             replica.apply(false);
             replica.add_children(id);
             replica.commit()?;
-            replica.index.has_removed()
+            let index = &replica.index;
+            index.has_removed() || index.children(id).any(|child| index.listings.get(&child.id).is_some_and(|etag| *etag != child.etag))
         };
-        // Moved or deleted: only the other folders tell.
-        if missing { self.refresh().await } else { Ok(()) }
+        // Moved or deleted: only the other folders tell. A folder in here may also have been listed before it changed.
+        if incomplete { self.refresh().await } else { Ok(()) }
     }
 
     /// Looks for changes in all folders whose children are known.
@@ -199,6 +200,8 @@ impl Domain {
         let mut seen = HashSet::new();
         let mut next = Some(Entry::ROOT.to_string());
         let mut result = Ok(());
+        let mut rounds = 0;
+        let mut complete = true;
         while let Some(id) = next {
             {
                 let _guard = self.listing.lock().await;
@@ -215,10 +218,21 @@ impl Domain {
             next = replica.index.listings.iter().filter(|(id, _)| !seen.contains(*id))
                 .filter_map(|(id, etag)| replica.index.items.get(id).filter(|entry| entry.etag != *etag))
                 .min_by_key(|entry| entry.path.len()).map(|entry| entry.id.clone());
+            // Something changed during the refresh, here or on the server, in a folder that was already seen.
+            if next.is_none() && replica.index.is_outdated() {
+                rounds += 1;
+                if rounds < 4 {
+                    seen.clear();
+                    next = Some(Entry::ROOT.to_string());
+                } else {
+                    // What seems to be gone may be in there. The next refresh tells.
+                    complete = !replica.index.has_removed();
+                }
+            }
         }
         let mut replica = self.replica();
         // All at once, so an item that moved between two folders is no deletion.
-        replica.apply(result.is_ok());
+        replica.apply(complete && result.is_ok());
         replica.commit()?;
         drop(replica);
         if result.is_ok() {
@@ -499,7 +513,11 @@ impl Domain {
                 }
                 error
             }
-            Work::Detour(job) => self.finish(&job, self.detour(&job).await),
+            Work::Detour(job) => {
+                // A folder that was changed by another client is no reason to give up.
+                let result = self.detour(&job).await.map_err(|error| if error == Error::NoSuchItem { Error::Interrupted } else { error });
+                self.finish(&job, result)
+            }
         };
         if let Err(error) = self.replica().commit() { eprintln!("The sync state was not saved: {error}"); }
         match error {
@@ -546,14 +564,19 @@ impl Domain {
     }
 
     async fn change(&self, job: &Job) -> Result<Outcome> {
-        let result = self.try_change(job).await;
-        // The answer to a change inside a folder that does not exist.
-        if !matches!(result, Err(Error::NoSuchItem | Error::Conflict(DavConflict::Conflict))) { return result; }
-        self.refresh().await?;
-        let replica = self.replica();
-        let parent = replica.node(job.ino).and_then(|node| replica.node(node.parent)).ok().and_then(|parent| parent.remote.as_ref());
-        // The folder is created again first, or the item goes to the folder that replaced it.
-        if parent != Some(&job.parent) { Err(Error::Interrupted) } else { fail(FOLDER_GONE) }
+        for attempt in 0..2 {
+            let result = self.try_change(job).await;
+            // The answer to a change inside a folder that does not exist.
+            if !matches!(result, Err(Error::NoSuchItem | Error::Conflict(DavConflict::Conflict))) { return result; }
+            self.refresh().await?;
+            let replica = self.replica();
+            let parent = replica.node(job.ino).and_then(|node| replica.node(node.parent)).ok().and_then(|parent| parent.remote.as_ref());
+            // The folder is created again first, or the item goes to the folder that replaced it.
+            if parent != Some(&job.parent) { return Err(Error::Interrupted); }
+            // Moved by another client: the refresh found its new place.
+            if attempt == 1 || replica.index.lookup(&job.parent).is_err() { break; }
+        }
+        fail(FOLDER_GONE)
     }
 
     async fn try_change(&self, job: &Job) -> Result<Outcome> {

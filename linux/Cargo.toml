@@ -6,6 +6,7 @@ members = ["core", "provider", "app"]
 version = "0.1.1"
 edition = "2024"
 license = "MIT"
+rust-version = "1.95"
 
 [profile.release]
 lto = "thin"

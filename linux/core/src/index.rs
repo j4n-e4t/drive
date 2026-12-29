@@ -17,16 +17,27 @@ impl Entry {
     pub fn matches_metadata(&self, base: &Version) -> bool { base.parent == self.parent && base.name == self.name() }
 }
 
+fn join(folder: &Entry, item: &Entry) -> Vec<String> { [folder.path.as_slice(), &[item.name().into()]].concat() }
+
 /// What is known about the server. `listings` has the version of every folder whose children are known.
 pub struct Index {
     pub items: HashMap<String, Entry>,
     pub listings: HashMap<String, String>,
     children: HashMap<String, HashSet<String>>,
     changed: HashSet<String>,
-    /// Not in its old folder any more, with the listing if there was one. It may turn up in another folder.
-    removed: HashMap<String, (Entry, Option<String>)>,
+    /// Not in their old folder any more. They may turn up in another one.
+    removed: HashMap<String, Removed>,
+    removals: u64,
     /// Rows that differ from the database.
     pub touched: HashSet<String>,
+}
+
+struct Removed {
+    entry: Entry,
+    /// The version of the known children, if there was one.
+    listing: Option<String>,
+    /// The same for everything that disappeared together with its folder.
+    removal: u64,
 }
 
 impl Default for Index {
@@ -37,7 +48,7 @@ impl Index {
     pub fn restore(items: impl IntoIterator<Item = Entry>, listings: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut index = Self {
             items: HashMap::new(), listings: listings.into_iter().collect(), children: HashMap::new(),
-            changed: HashSet::new(), removed: HashMap::new(), touched: HashSet::new(),
+            changed: HashSet::new(), removed: HashMap::new(), removals: 0, touched: HashSet::new(),
         };
         for entry in items { index.insert(entry); }
         index
@@ -58,6 +69,15 @@ impl Index {
         self.children.get(id).into_iter().flatten().filter_map(|child| self.items.get(child))
     }
 
+    fn is_inside(&self, id: &str, folder: &str) -> bool {
+        let mut place = id;
+        while place != Entry::ROOT {
+            if place == folder { return true; }
+            match self.items.get(place) { Some(entry) => place = &entry.parent, None => return false }
+        }
+        false
+    }
+
     fn descendants(&self, id: &str) -> Vec<String> {
         let mut all = Vec::new();
         let mut next = vec![id.to_string()];
@@ -75,31 +95,47 @@ impl Index {
 
     pub fn put(&mut self, mut entry: Entry) {
         if self.removed.contains_key(&entry.id) { self.bring_back(&entry.id); }
-        if let Some(old) = self.items.get(&entry.id) {
+        if self.is_inside(&entry.parent, &entry.id) {
+            // Two folders changed places, and only a part of that is known. The next refresh looks everywhere.
+            self.remove(&entry.id);
+            for (folder, etag) in &mut self.listings { etag.clear(); self.touched.insert(folder.clone()); }
+            return;
+        }
+        // The folder may have moved after this was requested.
+        if let Some(parent) = self.items.get(&entry.parent) && entry.id != Entry::ROOT { entry.path = join(parent, &entry); }
+        let id = entry.id.clone();
+        if let Some(old) = self.items.get(&id) {
             entry.pinned = old.pinned;
             if *old == entry { return; }
-            if old.folder && old.path != entry.path {
-                let depth = old.path.len();
-                for id in self.descendants(&entry.id).into_iter().skip(1) {
-                    let child = self.items.get_mut(&id).expect("children are items");
-                    child.path = [entry.path.as_slice(), &child.path[depth..]].concat();
-                    self.touched.insert(id);
-                }
-            }
         }
-        let id = entry.id.clone();
         self.insert(entry);
         self.change(&id);
+        self.move_children(&id);
     }
 
-    /// It only moved, so everything inside is still known.
-    fn bring_back(&mut self, id: &str) {
+    fn move_children(&mut self, id: &str) {
         let mut next = vec![id.to_string()];
         while let Some(id) = next.pop() {
-            let Some((entry, listing)) = self.removed.remove(&id) else { continue };
-            next.extend(self.removed.values().filter(|(child, _)| child.parent == id).map(|(child, _)| child.id.clone()));
-            if let Some(listing) = listing { self.listings.insert(id.clone(), listing); }
-            self.insert(entry);
+            let folder = &self.items[&id];
+            let moved: Vec<_> = self.children(&id).map(|child| (child.id.clone(), join(folder, child))).filter(|(id, path)| self.items[id].path != *path).collect();
+            for (id, path) in moved {
+                self.items.get_mut(&id).expect("children are items").path = path;
+                self.touched.insert(id.clone());
+                next.push(id);
+            }
+        }
+    }
+
+    /// It only moved, so everything that left with it is still inside. What was missing before stays missing.
+    fn bring_back(&mut self, id: &str) {
+        let Some(removal) = self.removed.get(id).map(|item| item.removal) else { return };
+        let mut next = vec![id.to_string()];
+        while let Some(id) = next.pop() {
+            let Some(mut item) = self.removed.remove(&id) else { continue };
+            if let Some(parent) = self.items.get(&item.entry.parent) { item.entry.path = join(parent, &item.entry); }
+            next.extend(self.removed.values().filter(|child| child.removal == removal && child.entry.parent == id).map(|child| child.entry.id.clone()));
+            if let Some(listing) = item.listing { self.listings.insert(id.clone(), listing); }
+            self.insert(item.entry);
             self.change(&id);
         }
     }
@@ -112,6 +148,7 @@ impl Index {
 
     /// Also forgets everything inside.
     pub fn remove(&mut self, id: &str) {
+        self.removals += 1;
         for id in self.descendants(id) {
             let Some(entry) = self.items.remove(&id) else { continue };
             if let Some(siblings) = self.children.get_mut(&entry.parent) { siblings.remove(&id); }
@@ -119,8 +156,15 @@ impl Index {
             let listing = self.listings.remove(&id);
             self.changed.remove(&id);
             self.touched.insert(id.clone());
-            self.removed.insert(id, (entry, listing));
+            self.removed.insert(id, Removed { entry, listing, removal: self.removals });
         }
+    }
+
+    /// The same for an item in a folder that is missing itself. It returns together with the folder.
+    pub fn follow(&mut self, id: &str, folder: &str) {
+        self.remove(id);
+        let Some(removal) = self.removed.get(folder).map(|folder| folder.removal) else { return };
+        for item in self.removed.values_mut() { if item.removal == self.removals { item.removal = removal; } }
     }
 
     /// Takes over the listing of one folder.
@@ -144,5 +188,9 @@ impl Index {
 
     /// Removed items since the last call. Only final after all folders were listed.
     pub fn take_removed(&mut self) -> Vec<String> { std::mem::take(&mut self.removed).into_keys().collect() }
+    /// Whether a folder changed since its children were listed.
+    pub fn is_outdated(&self) -> bool {
+        self.listings.iter().any(|(id, etag)| self.items.get(id).is_some_and(|entry| entry.etag != *etag))
+    }
     pub fn has_removed(&self) -> bool { !self.removed.is_empty() }
 }
